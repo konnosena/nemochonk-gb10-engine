@@ -4,7 +4,7 @@ Copyright 2026 NemoChonk GB10 contributors
 This repository is a modified version of the NemoChonk vLLM fork,
 https://github.com/mistral/Mistral5-NemoChonk-Preview (commit 16916ca8d880553d3fa46e40715654c1b6d2f2c3),
 which is based on vLLM (https://github.com/vllm-project/vllm). Both are licensed under the Apache License,
-Version 2.0 (see LICENSE). The changes made here are in the commit on top of 16916ca; files that were
+Version 2.0 (see LICENSE). The changes made here are in the commits on top of 16916ca; files that were
 modified carry the line "Modified in 2026 by NemoChonk GB10 contributors", and files that were added carry
 "Copyright 2026 NemoChonk GB10 contributors". The added files are also licensed under the Apache License,
 Version 2.0, unless their header says otherwise.

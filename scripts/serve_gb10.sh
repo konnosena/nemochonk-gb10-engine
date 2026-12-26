@@ -18,7 +18,7 @@ MODEL_DIR=${MODEL_DIR:-$HOME/models/NemoChonk-Nano-95B-A7B-Preview}   # weights 
 DRAFTER_DIR=${DRAFTER_DIR:-$HOME/models/nemochonk-nano-ja-mtp-drafter}  # drafter repository (safetensors + vocab json)
 WORK_DIR=${WORK_DIR:-$HOME/nemochonk-gb10}       # venv (from install_gb10.sh), caches, logs
 PORT=${PORT:-8080}
-HOST=${HOST:-0.0.0.0}                            # 127.0.0.1 = local clients only
+HOST=${HOST:-127.0.0.1}                          # 0.0.0.0 = reachable from the network (the API has no authentication)
 SPEC=${SPEC:-1}                                  # 1 = speculative decoding with the drafter, 0 = off
 # KV_BYTES                                       # KV cache pool in bytes; unset = tested size (below), empty = vLLM auto
 MOE_PRUNE=${MOE_PRUNE:-1}                        # 1 = decode-time routed-expert pruning (approximate), 0 = exact top-10

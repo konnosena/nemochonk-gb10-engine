@@ -1,28 +1,32 @@
+# Security updates only. The engine is tested with pinned versions (scripts/constraints_gb10.txt), so routine
+# version updates are off (open-pull-requests-limit: 0); fixes for known vulnerabilities still open one grouped PR.
 version: 2
 updates:
-  # Maintain dependencies for GitHub Actions
-  - package-ecosystem: "github-actions"
-    directory: "/"
-    schedule:
-      interval: "weekly"
   - package-ecosystem: "pip"
     directory: "/"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 0
     labels: ["dependencies"]
-    open-pull-requests-limit: 5
-    reviewers: ["khluu", "simon-mo"]
-    allow:
-      - dependency-type: "all"
+    groups:
+      security:
+        applies-to: security-updates
+        patterns: ["*"]
     ignore:
-      - dependency-name: "*"
-        update-types: ["version-update:semver-patch"]
+      # Tied to the pinned container image or capped on purpose; review their alerts by hand.
       - dependency-name: "torch"
       - dependency-name: "torchvision"
+      - dependency-name: "torchaudio"
       - dependency-name: "compressed-tensors"
-      - dependency-name: "ray[cgraph]" # Ray Compiled Graph
-      - dependency-name: "lm-eval"
+      - dependency-name: "setuptools" # triton needs < 81
+      - dependency-name: "ray" # tests need the 2.56 series
+  - package-ecosystem: "cargo"
+    directory: "/rust"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 0
+    labels: ["dependencies"]
     groups:
-      minor-update:
-        applies-to: version-updates
-        update-types: ["minor"]
+      security:
+        applies-to: security-updates
+        patterns: ["*"]

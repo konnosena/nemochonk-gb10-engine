@@ -124,7 +124,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 | `DRAFTER_DIR` | `~/models/nemochonk-nano-ja-mtp-drafter` | Drafter repository |
 | `WORK_DIR` | `~/nemochonk-gb10` | venv, caches and logs |
 | `PORT` | `8080` | API port |
-| `HOST` | `0.0.0.0` | Bind address (`127.0.0.1` for local clients only). The API has no authentication. |
+| `HOST` | `127.0.0.1` | Bind address. `0.0.0.0` accepts clients from the network; the API has no authentication, so use it only on a trusted network. |
 | `SPEC` | `1` | `0` turns speculative decoding off (no drafter needed) |
 | `KV_BYTES` | 41666288693 (`SPEC=1`), 43813772341 (`SPEC=0`) | KV cache size in bytes; set it empty for vLLM's automatic size |
 | `MOE_PRUNE` | `1` | `0` = exact top-10 expert routing |

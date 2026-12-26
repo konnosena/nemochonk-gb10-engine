@@ -29,22 +29,24 @@ A modified vLLM engine for serving **NemoChonk-Nano-95B-A7B-Preview** to several
 
 One GB10, configuration of `scripts/serve_gb10.sh`, idle server before each measurement.
 
-**Prefill** (time to first token, one request, prompt not in the prefix cache)
+**Prefill** (one request, prompt not in the prefix cache)
 
-| Target length | Prompt tokens | Time to first token |
+| Prompt length | Prefill speed | Time to first token |
 |---|---:|---:|
-| 8K | 9,100 | 1.111 s |
-| 32K | 31,015 | 3.827 s |
-| 128K | 121,342 | 15.169 s |
+| 8K | **8,190 tok/s** | 1.11 s |
+| 32K | **8,100 tok/s** | 3.83 s |
+| 128K | **8,000 tok/s** | 15.17 s |
 
-**Decode** (aggregate generation rate, N concurrent users, 1,024 tokens per request, temperature 1.0)
+Speed is prompt tokens divided by time to first token. The prompts were 9,100, 31,015 and 121,342 tokens long.
 
-| Concurrent users | Aggregate tok/s |
+**Decode** (all users combined, 1,024 tokens per request, temperature 1.0)
+
+| Concurrent users | Decode speed |
 |---:|---:|
-| 1 | about 88 |
-| 8 | 321 to 324 |
-| 16 | 396.8 |
-| 32 | 560.6 |
+| 1 | **88 tok/s** |
+| 8 | **321-324 tok/s** |
+| 16 | **397 tok/s** |
+| 32 | **561 tok/s** |
 
 The 1-user row was measured with the published drafter. The 8- and 16-user rows come from the same
 configuration with an earlier checkpoint of the drafter; at 32 users no tokens are drafted.

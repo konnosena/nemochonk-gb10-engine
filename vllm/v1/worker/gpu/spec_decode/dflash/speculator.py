@@ -1,8 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified in 2026 by NemoChonk GB10 contributors for NVIDIA GB10 serving; see NOTICE.
+"""DFlash speculator: drafts a whole block in one pass over context K/V that is
+projected from the target's hidden states.
+
+Environment flags, both off by default. They change which drafts are proposed,
+never which tokens are accepted.
+
+VLLM_DFLASH_WINDOW_SKIP=1
+    Project a prompt's hidden states only for the positions that the drafter's
+    sliding window can still reach once the prompt is done, and skip the drafter
+    in steps that finish no prompt and decode nothing. Off when the prefix cache
+    can resume a prompt far from its end, where the skipped K/V would be read.
+VLLM_SPEC_SKIP_K0=1
+    Skip the drafter in pure decode steps that schedule no drafts (dynamic
+    speculative decoding at high load). Their positions stay unset in the
+    drafter's K/V, so acceptance recovers only as the window moves past them.
+"""
+
 import copy
+import os
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -37,6 +57,9 @@ from vllm.v1.worker.gpu.spec_decode.utils import get_parallel_drafting_token_id
 from vllm.v1.worker.utils import AttentionGroup
 
 logger = init_logger(__name__)
+
+_WINDOW_SKIP = os.environ.get("VLLM_DFLASH_WINDOW_SKIP", "0") == "1"
+_SKIP_K0 = os.environ.get("VLLM_SPEC_SKIP_K0", "0") == "1"
 
 
 class DFlashSpeculator(DraftModelSpeculator):
@@ -163,6 +186,8 @@ class DFlashSpeculator(DraftModelSpeculator):
 
         self.query_cudagraph_manager: DFlashCudaGraphManager | None = None
         self.draft_kv_cache_group_id: int = -1
+        # Prompt tokens before the last _context_horizon ones need no context K/V.
+        self._context_horizon: int | None = None
 
     @property
     def attn_vllm_config(self) -> VllmConfig:
@@ -260,8 +285,8 @@ class DFlashSpeculator(DraftModelSpeculator):
         num_reqs = input_batch.num_reqs
         num_target_tokens = input_batch.num_tokens
         num_context = self._num_graph_context_tokens(num_graph_reqs)
-        self._store_hidden_states(
-            num_target_tokens, last_hidden_states, aux_hidden_states, num_context
+        self._stage_aux_hidden_states(
+            min(num_target_tokens, num_context), last_hidden_states, aux_hidden_states
         )
         if self._num_rejected is not None:
             self._num_rejected[:num_reqs].copy_(num_rejected[:num_reqs])
@@ -273,9 +298,15 @@ class DFlashSpeculator(DraftModelSpeculator):
             self._context_slot_mappings[:, num_target_tokens:num_context].fill_(
                 PAD_SLOT_ID
             )
-        else:
-            # Prefill context beyond the graph's rows is stored before replay.
-            self._precompute_context_kv(num_context, num_target_tokens)
+        # Prefill context beyond the graph's rows is stored before replay.
+        for start, end in self._context_rows(input_batch, dummy_run):
+            start = max(start, num_context)
+            if start < end:
+                self._store_hidden_states(
+                    end, last_hidden_states, aux_hidden_states, start
+                )
+                if not dummy_run:
+                    self._precompute_context_kv(start, end)
 
     def load_draft_model(
         self,
@@ -363,6 +394,9 @@ class DFlashSpeculator(DraftModelSpeculator):
         assert self.draft_kv_cache_group_ids, "No draft attention groups found."
         self.draft_kv_cache_group_id = self.draft_kv_cache_group_ids[0]
 
+        if _WINDOW_SKIP:
+            self._context_horizon = self._resolve_context_horizon()
+
         # Per-group context slot buffers for the precompute (one row per group).
         self._context_slot_mappings = make_slot_mappings(
             len(self.draft_kv_cache_group_ids), self.max_num_tokens, self.device
@@ -392,6 +426,38 @@ class DFlashSpeculator(DraftModelSpeculator):
                         layer_names, self.model.get_draft_attn_causal()
                     )
                 }
+
+    def _resolve_context_horizon(self) -> int | None:
+        """How many of a prompt's last tokens need context K/V, or None if all.
+
+        Drafts read one window back from the prompt's end. A request resuming
+        this prompt from the prefix cache reads one back from the last reusable
+        position, up to a block and the lookahead token before that end.
+        """
+        cache_config = self.vllm_config.cache_config
+        resume_lag = 0
+        if cache_config.enable_prefix_caching:
+            if (
+                cache_config.prefix_cache_retention_interval != 0
+                or cache_config.enable_mamba_shared_prefix_checkpoint
+            ):
+                return None
+            resume_lag = max(self.block_tables.block_sizes) + 1
+        layers = get_layers_from_vllm_config(
+            self.vllm_config,
+            AttentionLayerBase,  # type: ignore[type-abstract]
+            self.draft_attn_layer_names,
+        )
+        windows = [getattr(layer, "sliding_window", None) for layer in layers.values()]
+        if None in windows:
+            return None
+        horizon = max(windows) + resume_lag
+        logger.info(
+            "%s drafter reads the last %d tokens of a prompt",
+            self._speculator_name,
+            horizon,
+        )
+        return horizon
 
     @torch.inference_mode()
     def _run_model(
@@ -476,26 +542,55 @@ class DFlashSpeculator(DraftModelSpeculator):
             context_slots,
         )
 
+    def _finishes_no_prompt(self, input_batch: InputBatch) -> bool:
+        """Whether every request still has prompt tokens left after this step."""
+        num_scheduled = input_batch.num_scheduled_tokens
+        num_known = input_batch.num_computed_tokens_np + num_scheduled
+        return bool((num_known < input_batch.prefill_len_np).all())
+
+    def _context_rows(
+        self, input_batch: InputBatch, dummy_run: bool
+    ) -> list[tuple[int, int]]:
+        """The batch's row ranges whose context K/V a later draft can read."""
+        if self._context_horizon is None or dummy_run:
+            return [(0, input_batch.num_tokens)]
+        num_reqs = input_batch.num_reqs
+        bounds = input_batch.query_start_loc_np[: num_reqs + 1]
+        first_positions = input_batch.prefill_len_np - self._context_horizon
+        num_unread = first_positions - input_batch.num_computed_tokens_np
+        starts = np.clip(bounds[:-1] + num_unread, bounds[:-1], bounds[1:])
+        rows: list[tuple[int, int]] = []
+        for start, end in zip(starts.tolist(), bounds[1:].tolist()):
+            if rows and rows[-1][1] == start:
+                rows[-1] = rows[-1][0], end
+            elif start < end:
+                rows.append((start, end))
+        return rows
+
+    def _stage_aux_hidden_states(
+        self,
+        num_tokens: int,
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+    ) -> None:
+        """Hand the FULL graph's context rows to _prepare_graph_forward."""
+        if self._aux_staging is None:
+            self._store_hidden_states(num_tokens, last_hidden_states, aux_hidden_states)
+            return
+        assert aux_hidden_states
+        torch.cat(
+            [h[:num_tokens] for h in aux_hidden_states],
+            dim=-1,
+            out=self._aux_staging[:num_tokens],
+        )
+
     def _store_hidden_states(
         self,
         num_tokens: int,
         last_hidden_states: torch.Tensor,
         aux_hidden_states: list[torch.Tensor] | None,
-        num_graph_tokens: int = 0,
+        start: int = 0,
     ) -> None:
-        # A FULL graph combines its first num_graph_tokens rows from the staged
-        # aux hidden states; the remaining rows are combined here.
-        start = 0
-        if num_graph_tokens and self._aux_staging is not None:
-            assert aux_hidden_states
-            start = min(num_tokens, num_graph_tokens)
-            torch.cat(
-                [h[:start] for h in aux_hidden_states],
-                dim=-1,
-                out=self._aux_staging[:start],
-            )
-        if start == num_tokens:
-            return
         if aux_hidden_states:
             hidden_states = self.model.combine_hidden_states(
                 torch.cat([h[start:num_tokens] for h in aux_hidden_states], dim=-1).to(
@@ -574,6 +669,15 @@ class DFlashSpeculator(DraftModelSpeculator):
         if self.context_kv_only:
             num_speculative_tokens = 0
         num_reqs = input_batch.num_reqs
+        if dp_sync_state is None and not (dummy_run or is_profile):
+            if _WINDOW_SKIP and self._finishes_no_prompt(input_batch):
+                num_speculative_tokens = 0
+            elif (
+                _SKIP_K0
+                and num_speculative_tokens == 0
+                and int(input_batch.num_scheduled_tokens.max()) == 1
+            ):
+                return self.draft_tokens[:num_reqs].fill_(-1)
         if dummy_run and dp_sync_state is not None:
             num_reqs = min(num_reqs, dp_sync_state.num_reqs)
         num_target_tokens = input_batch.num_tokens
@@ -671,10 +775,11 @@ class DFlashSpeculator(DraftModelSpeculator):
         if num_speculative_tokens == 0:
             # No drafts are needed: store the context K/V to keep the drafter in
             # sync, and skip the query pass.
-            self._store_hidden_states(
-                num_target_tokens, last_hidden_states, aux_hidden_states
-            )
-            self._precompute_context_kv(0, num_target_tokens, dummy_run)
+            for start, end in self._context_rows(input_batch, dummy_run):
+                self._store_hidden_states(
+                    end, last_hidden_states, aux_hidden_states, start
+                )
+                self._precompute_context_kv(start, end, dummy_run)
             return self.draft_tokens[:num_reqs]
 
         batch_sync, num_batch_tokens = (
@@ -714,13 +819,16 @@ class DFlashSpeculator(DraftModelSpeculator):
                 dummy_run,
             )
         else:
-            self._store_hidden_states(
-                num_target_tokens, last_hidden_states, aux_hidden_states
-            )
+            context_rows = self._context_rows(input_batch, dummy_run)
+            for start, end in context_rows:
+                self._store_hidden_states(
+                    end, last_hidden_states, aux_hidden_states, start
+                )
             self.prepare_context_anchor(
                 num_reqs, input_batch.query_start_loc, num_rejected
             )
-            self._precompute_context_kv(0, num_target_tokens, dummy_run)
+            for start, end in context_rows:
+                self._precompute_context_kv(start, end, dummy_run)
 
         is_full_cudagraph = batch_desc.cg_mode == CUDAGraphMode.FULL
         # During FULL cudagraph with a model that supports decode metadata updates,

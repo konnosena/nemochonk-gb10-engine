@@ -10,10 +10,15 @@
 //     T = (I + A)^-1 by FLA's 16x16 forward substitution and the 64x64 merge (fp32 FMA dots in FLA's k order);
 //   * M = masked, decayed q k^T of the tokens whose last step is in the chunk.
 // T / M differ from the Triton kernel only by fp32 rounding (orders of the norm sums, cumsums and the substitution
-// sums). Outputs: T scratch [chunks][H][64][64] (lower 16x16 blocks), M scratch [chunks][H][32][64], post q / k / v.
+// sums).
+// Q8: q / k come normalized in INT8 + one FP32 scale per vector (../tpf, the fused GDP input GEMM did the conv and the
+// norm): no conv, no norm, no post-conv store here.
+// Outputs: T scratch [chunks][H][64][64] (lower 16x16 blocks), M scratch [chunks][H][32][64], post q / k / v.
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
+
+#include "../tpf/tpf_common.cuh"
 
 namespace {
 
@@ -48,6 +53,8 @@ struct Prm {
   __nv_bfloat16* tsc;
   __nv_bfloat16* msc;
   int H;
+  const uint8_t* q8;   // Q8: INT8 q [H][128] then k [H][3][128] of a row, its FP32 scales [4 H] at byte q8s; row stride
+  long long s8, q8s;   // s8 bytes
 };
 
 struct __align__(16) Smem {
@@ -96,6 +103,26 @@ __device__ __forceinline__ void mma16816(float* c, const uint32_t* a, uint32_t b
   asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// row vec (128 values) of the INT8 q / k section -> bf16
+__device__ __forceinline__ void load_q8(__nv_bfloat16* dst, const uint8_t* row, long long q8s, int vec) {
+  const float f = __ldg(reinterpret_cast<const float*>(row + q8s) + vec);
+  const uint4* src = reinterpret_cast<const uint4*>(row + KD * vec);
+  uint4 u[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) u[i] = __ldg(src + i);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const uint32_t w[4] = {u[i].x, u[i].y, u[i].z, u[i].w};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const uint32_t x = w[j] ^ 0x80808080u;
+      const uint2 o = make_uint2(tpf::pack2(tpf::s8f<0>(x) * f, tpf::s8f<1>(x) * f),
+                                 tpf::pack2(tpf::s8f<2>(x) * f, tpf::s8f<3>(x) * f));
+      *reinterpret_cast<uint2*>(dst + 16 * i + 4 * j) = o;
+    }
+  }
 }
 
 // conv of 8 columns over tokens t0 .. t0 + ntok - 1 (t0 = first output token - 3); emit(t, vals[8]) per output token
@@ -179,6 +206,7 @@ __device__ __forceinline__ void mm16(const float* X, int ldx, const float* Y, in
   __syncwarp();
 }
 
+template <bool Q8>
 __global__ void __launch_bounds__(NT, 2) wyp_kernel(const Prm p) {
   extern __shared__ __align__(16) uint8_t smem_raw[];
   Smem& sm = *reinterpret_cast<Smem*>(smem_raw);
@@ -220,7 +248,14 @@ __global__ void __launch_bounds__(NT, 2) wyp_kernel(const Prm p) {
     if ((s0 + r) / NH > T - 1) *reinterpret_cast<uint4*>(&sm.kn[r][(i & 15) * 8]) = make_uint4(0u, 0u, 0u, 0u);
   }
   __syncthreads();
-  if (tid < 48) {  // k: 8 columns of the head's 3 x 128
+  if (Q8 && tid < 88) {
+    if (tid < BT) {  // k step s0 + tid
+      const int s = s0 + tid, t = s / NH;
+      if (t < T) load_q8(sm.kn[tid], p.q8 + (bos + t) * p.s8, p.q8s, H + h * NH + s - NH * t);
+    } else if (ta + tid - BT <= tqh) {  // q of the owned tokens
+      load_q8(sm.qn[tid - BT], p.q8 + (bos + ta + tid - BT) * p.s8, p.q8s, h);
+    }
+  } else if (tid < 48) {  // k: 8 columns of the head's 3 x 128
     const int col = h * (NH * KD) + 8 * tid, j = tid >> 4, d0 = (tid & 15) * 8;
     conv8(p.xk, p.sx, p.wk, p.sw, p.ck + crow * p.s_row, p.s_dim, p.s_tok, has, bos, t0, tb - t0 + 1, col,
           [&](int t, uint4 v) {
@@ -273,7 +308,7 @@ __global__ void __launch_bounds__(NT, 2) wyp_kernel(const Prm p) {
   __syncthreads();
 
   // ---- k / q norms (2 threads per row), cumsums (warp 3)
-  {
+  if (!Q8) {
     const int r = tid >> 1, half = tid & 1;  // rows 0..63
     float ss = 0.f;
 #pragma unroll
@@ -310,6 +345,8 @@ __global__ void __launch_bounds__(NT, 2) wyp_kernel(const Prm p) {
         *q2 = __floats2bfloat162_rn(__fmul_rn(__low2float(v), rq_s), __fmul_rn(__high2float(v), rq_s));
       }
     }
+  }
+  {
     if (warp == 3) {
       // step cumsum: lane owns steps 2 lane, 2 lane + 1
       const float g0 = sm.gst[2 * lane], g1 = sm.gst[2 * lane + 1];
@@ -495,11 +532,14 @@ int wyp_launch(const void* xq, const void* xk, const void* xv, long long sx, con
                long long s_dim, long long s_tok, const void* sidx, const void* has, const void* cu, int N,
                const void* dec, long long sd, int dec_f32, const void* bl, long long sb, int bl_f32,
                const void* a_log, const void* dt_bias, float lb, int has_lb, float eps, void* pq, void* pk, void* pv,
-               long long sp, void* tsc, void* msc, int H, int nchunks, void* stream) {
+               long long sp, void* tsc, void* msc, int H, int nchunks, const void* q8, long long s8, long long q8s,
+               void* stream) {
   static bool attr = false;
   const int smem = static_cast<int>(sizeof(Smem));
   if (!attr) {
-    if (cudaFuncSetAttribute(wyp_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess) return 3;
+    if (cudaFuncSetAttribute(wyp_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess ||
+        cudaFuncSetAttribute(wyp_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess)
+      return 3;
     attr = true;
   }
   Prm p;
@@ -539,7 +579,11 @@ int wyp_launch(const void* xq, const void* xk, const void* xv, long long sx, con
   p.tsc = static_cast<__nv_bfloat16*>(tsc);
   p.msc = static_cast<__nv_bfloat16*>(msc);
   p.H = H;
-  wyp_kernel<<<dim3(nchunks, H), NT, smem, static_cast<cudaStream_t>(stream)>>>(p);
+  p.q8 = static_cast<const uint8_t*>(q8);
+  p.s8 = s8;
+  p.q8s = q8s;
+  if (q8 != nullptr) wyp_kernel<true><<<dim3(nchunks, H), NT, smem, static_cast<cudaStream_t>(stream)>>>(p);
+  else wyp_kernel<false><<<dim3(nchunks, H), NT, smem, static_cast<cudaStream_t>(stream)>>>(p);
   return cudaGetLastError() == cudaSuccess ? 0 : 4;
 }
 

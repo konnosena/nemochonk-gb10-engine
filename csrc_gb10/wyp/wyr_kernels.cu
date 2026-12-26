@@ -10,9 +10,12 @@
 //     A fragments), o = (qn S^T) exp(gq) scale + (M vn) scale, S = S exp(g_last) + (kn^T vd)^T.
 // Same formulas and roundings as the Triton kernel except the fp32 summation orders of the norms / cumsums / dots
 // (not bit-identical).
+// Q8: q / k arrive normalized in INT8 + one FP32 scale per vector and v post-conv (../tpf, the fused GDP input GEMM).
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
+
+#include "../tpf/tpf_common.cuh"
 
 namespace {
 
@@ -42,6 +45,8 @@ struct Prm {
   const int* sidx; const uint8_t* has; const int* cu; int N;
   const int* ck; float* ckst; long long ck_row, ck_head;
   int H;
+  const uint8_t* q8;   // Q8: INT8 q [H][128] then k [H][3][128] of a row, its FP32 scales [4 H] at byte q8s; row stride
+  long long s8, q8s;   // s8 bytes; xv is then the post-conv v section
 };
 
 struct __align__(16) Smem {
@@ -212,13 +217,41 @@ __device__ __forceinline__ uint4 state8(const __nv_bfloat16* S, long long s_dim,
   return make_uint4(h16[0] | (h16[1] << 16), h16[2] | (h16[3] << 16), h16[4] | (h16[5] << 16), h16[6] | (h16[7] << 16));
 }
 
-template <bool KC, bool QC>
+// 64 INT8 values x f -> bf16 at d1, and those x be x ee -> d2
+template <bool TWO>
+__device__ __forceinline__ void cvt_q8(const uint8_t* src, float f, __nv_bfloat16* d1, float be, float ee,
+                                       __nv_bfloat16* d2) {
+#pragma unroll
+  for (int i = 0; i < 64; i += 16) {
+    const uint4 u = *reinterpret_cast<const uint4*>(src + i);
+    const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+    uint32_t o[8];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const uint32_t x = w[j] ^ 0x80808080u;
+      o[2 * j] = pack2(tpf::s8f<0>(x) * f, tpf::s8f<1>(x) * f);
+      o[2 * j + 1] = pack2(tpf::s8f<2>(x) * f, tpf::s8f<3>(x) * f);
+    }
+    const uint4 a = make_uint4(o[0], o[1], o[2], o[3]), b = make_uint4(o[4], o[5], o[6], o[7]);
+    *reinterpret_cast<uint4*>(d1 + i) = a;
+    *reinterpret_cast<uint4*>(d1 + i + 8) = b;
+    if (TWO) {
+      *reinterpret_cast<uint4*>(d2 + i) = scale8b(a, be, ee);
+      *reinterpret_cast<uint4*>(d2 + i + 8) = scale8b(b, be, ee);
+    }
+  }
+}
+
+template <bool KC, bool QC, bool Q8>
 __global__ void __launch_bounds__(NT, 1) wyr_kernel(const Prm p) {
   extern __shared__ __align__(16) uint8_t smem_raw[];
   Smem& sm = *reinterpret_cast<Smem*>(smem_raw);
   typedef __nv_bfloat16 KRow[K_LD];
   typedef __nv_bfloat16 VRow[V_LD];
   VRow* vd = reinterpret_cast<VRow*>(&sm.kb[0][0]);
+  constexpr int L8 = KD + 16;  // Q8 staging rows: 128 INT8 + the scale, in the unused kx buffer
+  uint8_t* k8 = reinterpret_cast<uint8_t*>(sm.kx);
+  uint8_t* sq8 = k8 + BT * L8;
   const int iv = blockIdx.x, h = blockIdx.y, n = blockIdx.z, H = p.H;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g8 = lane >> 2, q4 = lane & 3;
   int cg0 = 0;
@@ -241,7 +274,7 @@ __global__ void __launch_bounds__(NT, 1) wyr_kernel(const Prm p) {
     const int r = i / BT, cc = i % BT;
     if ((cc >> 4) > (r >> 4)) sm.tm[r][cc] = __float2bfloat16(0.f);
   }
-  for (int i = tid; i < NH * BV * 4; i += NT) {
+  for (int i = tid; !Q8 && i < NH * BV * 4; i += NT) {
     const int j = i / (BV * 4), cc = (i / 4) % BV, tap = i % 4;
     const long long col = static_cast<long long>(h * NH + j) * VD + BV * iv + cc;
     sm.wv[j][cc][tap] = __bfloat162float(p.wv[col * p.sw + tap]);
@@ -263,6 +296,14 @@ __global__ void __launch_bounds__(NT, 1) wyr_kernel(const Prm p) {
           cp16(dst, p.xk + (bos + (ok ? t : 0)) * p.sx + col, ok);
         }
       }
+    } else if (Q8) {
+      for (int i = tid; i < BT * 8; i += NT) {
+        const int r = i >> 3, part = i & 7, s = G.s0 + r, t = s / NH, vec = H + h * NH + s - NH * t;
+        const bool ok = c < NTc && t < T;
+        const uint8_t* row = p.q8 + (bos + (ok ? t : 0)) * p.s8;
+        cp16(k8 + r * L8 + 16 * part, row + vec * KD + 16 * part, ok);
+        if (part == 0) cp4(k8 + r * L8 + KD, row + p.q8s + 4 * vec, ok);
+      }
     } else {
       KRow* kbuf = (c & 1) ? reinterpret_cast<KRow*>(sm.kx) : sm.k;
       for (int i = tid; i < BT * 16; i += NT) {
@@ -276,10 +317,10 @@ __global__ void __launch_bounds__(NT, 1) wyr_kernel(const Prm p) {
       const int r = i / (NH * 4), j = (i / 4) % NH, part = i % 4, t = G.ta - 3 + r;
       const long long col = static_cast<long long>(h * NH + j) * VD + BV * iv + 8 * part;
       __nv_bfloat16* dst = &sm.vraw[r][j * BV + 8 * part];
-      if (c < NTc && t < 0) {  // conv-state slots (strided columns): plain loads, first chunk only
+      if (!Q8 && c < NTc && t < 0) {  // conv-state slots (strided columns): plain loads, first chunk only
         *reinterpret_cast<uint4*>(dst) = state8(cvr, p.cs_dim, p.cs_tok, col, t, has);
       } else {
-        const bool ok = c < NTc && t >= 0 && t <= G.tb;
+        const bool ok = c < NTc && t >= (Q8 ? G.ta : 0) && t <= G.tb;
         cp16(dst, p.xv + (bos + (ok ? t : 0)) * p.sx + col, ok);
       }
     }
@@ -318,6 +359,14 @@ __global__ void __launch_bounds__(NT, 1) wyr_kernel(const Prm p) {
           const bool ok = c < NTc && t >= 0 && r - 3 < G.nq;
           cp16(&sm.q[r][8 * part], p.xq + (bos + (ok ? t : 0)) * p.sx + col, ok);
         }
+      }
+    } else if (Q8) {
+      for (int i = tid; i < QR * 8; i += NT) {
+        const int r = i >> 3, part = i & 7;
+        const bool ok = c < NTc && r < G.nq;
+        const uint8_t* row = p.q8 + (bos + (ok ? G.ta + r : 0)) * p.s8;
+        cp16(sq8 + r * L8 + 16 * part, row + h * KD + 16 * part, ok);
+        if (part == 0) cp4(sq8 + r * L8 + KD, row + p.q8s + 4 * h, ok);
       }
     } else {
       for (int i = tid; i < QR * 16; i += NT) {
@@ -368,7 +417,7 @@ __global__ void __launch_bounds__(NT, 1) wyr_kernel(const Prm p) {
 
   for (int c = 0; c < NTc; ++c) {
     const Geo G = geo(c, T);
-    KRow* kn_t = (!KC && (c & 1)) ? reinterpret_cast<KRow*>(sm.kx) : sm.k;
+    KRow* kn_t = (!KC && !Q8 && (c & 1)) ? reinterpret_cast<KRow*>(sm.kx) : sm.k;
     wait_group<1>();  // KV, TM of chunk c (QM may still fly)
     __syncthreads();
 
@@ -480,7 +529,12 @@ __global__ void __launch_bounds__(NT, 1) wyr_kernel(const Prm p) {
         }
       }
     } else {
-      {
+      if (Q8) {
+        const int r = tid >> 1, half = tid & 1;
+        const uint8_t* src = k8 + r * L8;
+        cvt_q8<true>(src + 64 * half, *reinterpret_cast<const float*>(src + KD), &sm.k[r][64 * half], sm.beta[r],
+                     sm.eg[r], &sm.kb[r][64 * half]);
+      } else {
         const int r = tid >> 1, half = tid & 1;
         __nv_bfloat16* kr = &kn_t[r][64 * half];
         float ss = 0.f;
@@ -504,7 +558,9 @@ __global__ void __launch_bounds__(NT, 1) wyr_kernel(const Prm p) {
         for (int hc = 0; hc < 2; ++hc) {
           const int c0 = 16 * (tid & 1) + 8 * hc;
           uint4 o = make_uint4(0u, 0u, 0u, 0u);
-          if (t < T) {
+          if (Q8 && t < T) {
+            o = scale8(*reinterpret_cast<const uint4*>(&sm.vraw[t - G.ta + 3][j * BV + c0]), sm.beta[r]);
+          } else if (t < T) {
             float w[8][4];
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
@@ -617,6 +673,11 @@ __global__ void __launch_bounds__(NT, 1) wyr_kernel(const Prm p) {
       __syncthreads();
 #pragma unroll
       for (int o = 0; o < 3; ++o) *reinterpret_cast<uint4*>(&sm.q[r0 + o][kk0]) = res[o];
+    } else if (Q8) {
+      const int r = tid >> 1, half = tid & 1;
+      const uint8_t* src = sq8 + r * L8;
+      if (r < QR)
+        cvt_q8<false>(src + 64 * half, *reinterpret_cast<const float*>(src + KD), &sm.q[r][64 * half], 0.f, 0.f, nullptr);
     } else if (tid < 64) {  // q norms: 2 threads per row (whole warps for the shuffle; rows >= QR idle)
       const int r = min(tid >> 1, QR - 1), half = tid & 1;
       __nv_bfloat16* qr = &sm.q[r][64 * half];
@@ -739,16 +800,16 @@ __global__ void __launch_bounds__(NT, 1) wyr_kernel(const Prm p) {
   }
 }
 
-template <bool KC, bool QC>
+template <bool KC, bool QC, bool Q8 = false>
 int launch_t(const Prm& p, int N, cudaStream_t stream) {
   static bool attr = false;
   const int smem = static_cast<int>(sizeof(Smem));
   if (!attr) {
-    if (cudaFuncSetAttribute(wyr_kernel<KC, QC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess)
+    if (cudaFuncSetAttribute(wyr_kernel<KC, QC, Q8>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess)
       return 3;
     attr = true;
   }
-  wyr_kernel<KC, QC><<<dim3(VD / BV, p.H, N), NT, smem, stream>>>(p);
+  wyr_kernel<KC, QC, Q8><<<dim3(VD / BV, p.H, N), NT, smem, stream>>>(p);
   return cudaGetLastError() == cudaSuccess ? 0 : 4;
 }
 
@@ -758,7 +819,7 @@ extern "C" {
 
 int wyr_smem() { return static_cast<int>(sizeof(Smem)); }
 
-// flags: 1 = KC (k conv here; k unused), 2 = QC (q conv here; q unused)
+// flags: 1 = KC (k conv here; k unused), 2 = QC (q conv here; q unused); q8 non-null: Q8
 int wyr_launch(const void* q, long long sq, const void* k, long long sk, const void* xq, const void* xk, const void* xv,
                long long sx, const void* wq, const void* wk, const void* wv, long long sw, const void* cq,
                const void* cks, const void* cv, long long cs_row, long long cs_dim, long long cs_tok, const void* dec,
@@ -766,7 +827,7 @@ int wyr_launch(const void* q, long long sq, const void* k, long long sk, const v
                const void* dt_bias, float lb, int has_lb, float scale, float eps, void* out, long long so,
                const void* tsc, const void* msc, void* st, long long st_row, long long st_head, const void* sidx,
                const void* has, const void* cu, int N, const void* ck, void* ckst, long long ck_row, long long ck_head,
-               int H, int flags, void* stream) {
+               int H, int flags, const void* q8, long long s8, long long q8s, void* stream) {
   Prm p;
   p.q = static_cast<const __nv_bfloat16*>(q); p.sq = sq;
   p.k = static_cast<const __nv_bfloat16*>(k); p.sk = sk;
@@ -787,7 +848,9 @@ int wyr_launch(const void* q, long long sq, const void* k, long long sk, const v
   p.N = N;
   p.ck = static_cast<const int*>(ck); p.ckst = static_cast<float*>(ckst); p.ck_row = ck_row; p.ck_head = ck_head;
   p.H = H;
+  p.q8 = static_cast<const uint8_t*>(q8); p.s8 = s8; p.q8s = q8s;
   cudaStream_t s = static_cast<cudaStream_t>(stream);
+  if (q8 != nullptr) return launch_t<false, false, true>(p, N, s);
   switch (flags & 3) {
     case 0: return launch_t<false, false>(p, N, s);
     case 1: return launch_t<true, false>(p, N, s);

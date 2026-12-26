@@ -16,7 +16,9 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd "$HERE/.." && pwd)
 NVCC=${NVCC:-/usr/local/cuda/bin/nvcc}
 OUT_ROOT=${OUT_ROOT:-$REPO/vllm/models/mistral/mistral_large5/nvidia}
-ARCH=(-gencode arch=compute_121a,code=sm_121a)
+# SM_ARCHS="121a 120a" also builds for sm_120 cards (development on a PC GPU)
+ARCH=()
+for a in ${SM_ARCHS:-121a}; do ARCH+=(-gencode "arch=compute_$a,code=sm_$a"); done
 FLAGS=(-O3 -std=c++17 -shared -Xcompiler -fPIC -lineinfo)
 
 command -v "$NVCC" >/dev/null || { echo "nvcc not found at $NVCC (set NVCC=...)"; exit 1; }
@@ -35,6 +37,7 @@ TARGETS=(
   "fidx:fidx/fidx_kernels.cu:fidx:_fidx_C.so:"
   "wyp:wyp/wyp_kernels.cu:wyp:_wyp_C.so:"
   "wyr:wyp/wyr_kernels.cu:wyp:_wyr_C.so:"
+  "tpf:tpf/tpf_kernels.cu:tpf:_tpf_C.so:"
 )
 
 SELECTED=("$@")

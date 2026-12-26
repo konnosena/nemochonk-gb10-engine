@@ -95,7 +95,7 @@ def _libwyp():
         lib = ctypes.CDLL(os.path.join(os.path.dirname(__file__), "wyp", "_wyp_C.so"))
         vp, i, f, ll = ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_longlong
         lib.wyp_launch.argtypes = [vp, vp, vp, ll, vp, vp, vp, ll, vp, vp, vp, ll, ll, ll, vp, vp, vp, i,
-                                   vp, ll, i, vp, ll, i, vp, vp, f, i, f, vp, vp, vp, ll, vp, vp, i, i, vp]
+                                   vp, ll, i, vp, ll, i, vp, vp, f, i, f, vp, vp, vp, ll, vp, vp, i, i, vp, ll, ll, vp]
         lib.wyp_launch.restype = i
         _LIBWYP = lib
     return _LIBWYP
@@ -121,7 +121,7 @@ def _libwyr():
         vp, i, f, ll = ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_longlong
         lib.wyr_launch.argtypes = [vp, ll, vp, ll, vp, vp, vp, ll, vp, vp, vp, ll, vp, vp, vp, ll, ll, ll, vp, ll, i,
                                    vp, ll, i, vp, vp, f, i, f, f, vp, ll, vp, vp, vp, ll, ll, vp, vp, vp, i, vp, vp,
-                                   ll, ll, i, i, vp]
+                                   ll, ll, i, i, vp, ll, ll, vp]
         lib.wyr_launch.restype = i
         _LIBWYR = lib
     return _LIBWYR
@@ -1169,7 +1169,7 @@ def gdp_wy_prefill(
                 al.data_ptr(), db.data_ptr(), float(lower_bound) if lower_bound is not None else 0.0,
                 int(lower_bound is not None), 1e-6, None if qconv else q.data_ptr(), None if kconv else k.data_ptr(),
                 None if vconv else v.data_ptr(), post.stride(0),
-                t_scr.data_ptr(), m_scr.data_ptr(), H, nc_max, torch.cuda.current_stream(q.device).cuda_stream)
+                t_scr.data_ptr(), m_scr.data_ptr(), H, nc_max, None, 0, 0, torch.cuda.current_stream(q.device).cuda_stream)
             if rc != 0:
                 raise RuntimeError(f"wyp_launch failed: {rc}")
         else:
@@ -1198,7 +1198,7 @@ def gdp_wy_prefill(
                 t_scr.data_ptr(), m_scr.data_ptr(), ssm_state.data_ptr(), ssm_state.stride(0), ssm_state.stride(1),
                 state_indices.data_ptr(), has.data_ptr(), cu_seqlens.data_ptr(), N,
                 ck_args[0].data_ptr(), ck_args[1].data_ptr(), ck_args[2], ck_args[3], H,
-                int(kconv) | (2 if qconv else 0), torch.cuda.current_stream(q.device).cuda_stream)
+                int(kconv) | (2 if qconv else 0), None, 0, 0, torch.cuda.current_stream(q.device).cuda_stream)
             if rc != 0:
                 raise RuntimeError(f"wyr_launch failed: {rc}")
             return out

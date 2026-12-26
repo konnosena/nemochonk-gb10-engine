@@ -3,7 +3,7 @@
 version: 2
 updates:
   - package-ecosystem: "pip"
-    directory: "/"
+    directories: ["/", "/requirements", "/requirements/build", "/requirements/test"] # security updates match by manifest directory
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 0

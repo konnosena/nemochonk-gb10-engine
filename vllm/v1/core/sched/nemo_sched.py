@@ -28,6 +28,11 @@ Short prompts (<= NEMO_SHORT_PROMPT) are never throttled and are served before
 the remaining chunks of long prompts (their tokens are reserved out of the
 step's token budget), so a new user's TTFT does not queue behind a long prefill.
 
+NEMO_BUSY_BUDGET > 0 caps a step's tokens while a request is decoding.  A server can then
+run with a larger max_num_batched_tokens (every prefill step reads all routed-expert
+weights once, so fewer, larger steps cost less per token) and decoders still never wait
+longer for a step than with max_num_batched_tokens = NEMO_BUSY_BUDGET.
+
 Knobs come from the environment and may be changed at runtime through the JSON
 file named by NEMO_SCHED_FILE (re-read when its mtime changes).
 """
@@ -52,6 +57,7 @@ _DEFAULTS = {
     "NEMO_PREFILL_CHUNK": 1408.0,  # long-prefill tokens per prefill step (duty)
     "NEMO_PREFILL_CAP": 0.0,  # mix mode: fixed long-prefill tokens per step, 0 = adaptive
     "NEMO_SHORT_PROMPT": 8192.0,  # prompts up to this are never throttled
+    "NEMO_BUSY_BUDGET": 0.0,  # >0: token budget of a step while requests decode
 }
 
 
@@ -170,7 +176,8 @@ class NemoSchedCtl:
         return int(min(max(k, 0), self.k["NEMO_DUTY_KMAX"]))
 
     # ------------------------------------------------------------- per step
-    def begin_step(self, sched, token_budget: int) -> None:
+    def begin_step(self, sched, token_budget: int) -> int:
+        """Set the step's caps; returns its token budget."""
         self._reload()
         self.active = False
         self.hold = False
@@ -179,7 +186,7 @@ class NemoSchedCtl:
         self.long_tok = 0
         self.other_tok = 0
         if not self.enabled:
-            return
+            return token_budget
         n_dec = 0
         long_pf = False
         short_tok = 0
@@ -205,16 +212,18 @@ class NemoSchedCtl:
             else:
                 short_tok += max(r.num_tokens - r.num_computed_tokens, 1)
         self.n_dec = n_dec
+        if n_dec and self.k["NEMO_BUSY_BUDGET"] > 0:
+            token_budget = min(token_budget, int(self.k["NEMO_BUSY_BUDGET"]))
         if not long_pf:
             self.hold_left = 0
-            return
+            return token_budget
         self.active = True
         if short_tok > 0:
             # short prompts first: long chunks only get what they leave
             self.long_cap = max(token_budget - short_tok, 0)
         if n_dec == 0:
             self.hold_left = 0
-            return
+            return token_budget
         if self.k["NEMO_DUTY"] > 0:
             if self.hold_left > 0:
                 self.hold_left -= 1
@@ -232,6 +241,7 @@ class NemoSchedCtl:
             self.long_cap = chunk if self.long_cap is None else min(
                 self.long_cap, chunk
             )
+        return token_budget
 
     def grant(self, r, start: int, want: int) -> int:
         """Cap `want` prefill tokens of request r (long prompts only)."""

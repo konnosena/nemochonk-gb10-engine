@@ -888,7 +888,7 @@ class Scheduler(SchedulerInterface):
             num_running + num_waiting
         )
         nemo = self._nemo
-        nemo.begin_step(self, token_budget)
+        token_budget = nemo.begin_step(self, token_budget)
 
         # First, schedule the RUNNING requests.
         req_index = 0

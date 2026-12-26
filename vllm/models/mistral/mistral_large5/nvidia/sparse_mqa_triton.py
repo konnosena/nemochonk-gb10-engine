@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified in 2026 by NemoChonk GB10 contributors for NVIDIA GB10 serving; see NOTICE.
 """Triton kernels for `SPARSE_MQA` (head dim 256, BF16 and `fp8_ds_mla` KV).
 
 Provides Triton sparse MQA kernels for both SM90 and SM100 GPUs:
@@ -750,6 +751,8 @@ def _run_sparse_mqa(
     num_splits: int | None,
     *,
     is_fp8: bool,
+    final_block_n: int = _BLOCK_N,
+    final_num_stages: int = 2,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     assert attn_sink is None, (
         f"Triton sparse MQA does not support attn_sink, got {tuple(attn_sink.shape)}"
@@ -848,12 +851,12 @@ def _run_sparse_mqa(
                 lse.stride(1),
                 sm_scale_log2,
                 BLOCK_H=block_h,
-                BLOCK_N=_BLOCK_N,
+                BLOCK_N=final_block_n,
                 GROUP_SIZE=_GROUP_SIZE,
                 HAS_TOPK_LENGTH=has_topk_length,
                 LOGE2_VAL=LOGE2,
                 num_warps=num_warps,
-                num_stages=2,
+                num_stages=final_num_stages,
             )
         else:
             _sparse_mqa_bf16_final_kernel[grid](
@@ -1018,8 +1021,11 @@ def triton_sparse_mqa_fp8_fwd(
     topk_length: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     num_splits: int | None = None,
+    final_block_n: int = _BLOCK_N,
+    final_num_stages: int = 2,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Triton FP8 (`fp8_ds_mla`) sparse MQA attention (528-byte rows)."""
+    """Triton FP8 (`fp8_ds_mla`) sparse MQA attention (528-byte rows). `final_block_n` /
+    `final_num_stages`: launch config of the unsplit kernel (round 8)."""
     return _run_sparse_mqa(
         q,
         kv,
@@ -1030,6 +1036,8 @@ def triton_sparse_mqa_fp8_fwd(
         out,
         num_splits,
         is_fp8=True,
+        final_block_n=final_block_n,
+        final_num_stages=final_num_stages,
     )
 
 

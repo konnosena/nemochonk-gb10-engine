@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified in 2026 by NemoChonk GB10 contributors for NVIDIA GB10 serving; see NOTICE.
 """Humming GEMM as a mixed-precision WNA16Int linear kernel."""
 
 import torch
@@ -77,6 +78,15 @@ class HummingLinearKernel(MPLinearKernel):
         )
         self.compute_config = get_humming_linear_compute_config()
         self.locks = create_humming_locks(layer.weight.device)
+        # round 12: decode-row tilings of the ML5 INT4 trunk GEMVs (VLLM_ML5_DEC_TUNE)
+        self.tuning_config = None
+        if self.config.weight_type.size_bits == 4 and group_size == 32 and self.config.zero_points:
+            from vllm.models.mistral.mistral_large5.nvidia.trunk_mx8 import dec_tuning
+
+            n_ = getattr(layer, "output_size_per_partition", None)
+            k_ = getattr(layer, "input_size_per_partition", None)
+            if n_ and k_:
+                self.tuning_config = dec_tuning(self.layer_config, self.compute_config, "i4", int(n_), int(k_))
 
     def apply_weights(
         self,
@@ -95,4 +105,5 @@ class HummingLinearKernel(MPLinearKernel):
             layer_config=self.layer_config,
             compute_config=self.compute_config,
             locks=self.locks,
+            tuning_config=getattr(self, "tuning_config", None),
         )

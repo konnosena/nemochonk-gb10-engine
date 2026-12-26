@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified in 2026 by NemoChonk GB10 contributors for NVIDIA GB10 serving; see NOTICE.
+# Includes modifications Copyright 2026 Tech2wild, licensed under the Apache License,
+# Version 2.0; see NOTICE.
 """A layer that compute logits from hidden_stats."""
 
 from collections.abc import Callable
@@ -144,6 +147,15 @@ class LogitsProcessor(PluggableLayer):
         embedding_bias: torch.Tensor | None,
     ) -> torch.Tensor:
         """Project hidden states through the lm_head, honoring head_dtype."""
+        mxfp8_head = getattr(lm_head, "_mxfp8_head", None)
+        if mxfp8_head is not None:
+            # ML5 VLLM_ML5_MXFP8_LM_HEAD: MXFP8 GEMM (BF16 out), upcast to head_dtype.
+            logits, _ = mxfp8_head[0](hidden_states)
+            if embedding_bias is not None:
+                logits = logits + embedding_bias
+            if self.head_dtype is not None and logits.dtype != self.head_dtype:
+                logits = logits.to(self.head_dtype)
+            return logits
         if self.head_dtype is None or self.head_dtype == hidden_states.dtype:
             return lm_head.quant_method.apply(
                 lm_head, hidden_states, bias=embedding_bias

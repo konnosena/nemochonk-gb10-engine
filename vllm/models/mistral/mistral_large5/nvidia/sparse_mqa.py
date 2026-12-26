@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified in 2026 by NemoChonk GB10 contributors for NVIDIA GB10 serving; see NOTICE.
+# Includes modifications Copyright 2026 Tech2wild, licensed under the Apache License,
+# Version 2.0; see NOTICE.
 """Top-k sparse attention for MQA layers with K and V of head size 256.
 
 The layer's DSA indexer writes, for every query token, the request-relative
@@ -86,6 +89,17 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.workspace import current_workspace_manager
 
 logger = init_logger(__name__)
+
+# VLLM_ML5_SMQA_PREFILL_FP8=1 (round 8): prefill tokens attend straight from the fp8_ds_mla cache
+# with the direct FP8 kernel (as decode does) instead of dequantizing their whole context into the BF16 workspace
+# and running the BF16 kernel: half the gathered bytes and no dequant pass. The power-of-two group scales are
+# factored out of the dots; the result differs from the workspace path only by fp32 summation grouping (77% of the
+# outputs bit-identical, max 1 bf16 ulp on real top-k sets). Launch config of the unsplit kernel for prefill:
+# VLLM_ML5_SMQA_PREFILL_BN (32) / VLLM_ML5_SMQA_PREFILL_STAGES (3); real 108K-key sets 17.3 -> 10.8 ms / 9.6K rows.
+_SMQA_PREFILL_FP8 = __import__("os").environ.get("VLLM_ML5_SMQA_PREFILL_FP8", "0") == "1"
+_SMQA_PREFILL_BN = int(__import__("os").environ.get("VLLM_ML5_SMQA_PREFILL_BN", "32"))
+_SMQA_PREFILL_STAGES = int(__import__("os").environ.get("VLLM_ML5_SMQA_PREFILL_STAGES", "3"))
+_SMQA_LOGGED: list = []
 
 _HEAD_SIZE = 256
 _MAX_NUM_HEADS = 128
@@ -225,7 +239,7 @@ class MistralSparseMQABackend(AttentionBackend):
 
     @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
-        return capability.major in (9, 10)
+        return capability.major in (9, 10, 12)
 
     @classmethod
     def is_sparse(cls) -> bool:
@@ -282,6 +296,7 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+        self.supports_draft_decode_metadata_update = self.dcp_size == 1
         self.token_to_req_buffer = torch.empty(
             vllm_config.scheduler_config.max_num_batched_tokens,
             dtype=torch.int32,
@@ -422,6 +437,10 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
         return replace(
             metadata, block_table=blk_table, slot_mapping=slot_mapping, prefill=prefill
         )
+
+    def update_draft_decode_metadata(self, metadata: SparseMQAMetadata) -> None:
+        """Decode metadata reads GPU tensors updated in place across draft steps."""
+        return
 
 
 class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
@@ -593,6 +612,15 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             return output
         # Prefill tokens select rows of their chunk's workspace.
         prefill = attn_metadata.prefill
+        direct = prefill is not None and _SMQA_PREFILL_FP8 and self.is_fp8
+        if direct:
+            if not _SMQA_LOGGED:
+                _SMQA_LOGGED.append(1)
+                logger.info(
+                    "VLLM_ML5_SMQA_PREFILL_FP8: prefill sparse MQA from the FP8 cache (BLOCK_N %d, stages %d)",
+                    _SMQA_PREFILL_BN, _SMQA_PREFILL_STAGES,
+                )
+            prefill = None
         global_indices, valid_counts = triton_convert_req_index_to_global_index(
             attn_metadata.token_to_req[:num_tokens],
             attn_metadata.block_table,
@@ -611,6 +639,16 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         )
         kv = rows.unsqueeze(1)
         indices = global_indices.unsqueeze(1)
+        if direct:
+            nd = attn_metadata.num_fp8_tokens
+            if nd:
+                self.kernel(query[:nd], kv, indices[:nd], self.scale, None, valid_counts[:nd], output[:nd])
+            pf = slice(nd, num_tokens)
+            triton_sparse_mqa_fp8_fwd(
+                query[pf], kv, indices[pf], self.scale, None, valid_counts[pf], output[pf],
+                final_block_n=_SMQA_PREFILL_BN, final_num_stages=_SMQA_PREFILL_STAGES,
+            )
+            return output
         if prefill is None:
             # The kernel pads small head counts itself and splits the top-k of
             # small batches across CTAs.

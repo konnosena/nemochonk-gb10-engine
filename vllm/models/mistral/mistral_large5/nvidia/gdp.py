@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified in 2026 by NemoChonk GB10 contributors for NVIDIA GB10 serving; see NOTICE.
 """Mistral's Gated DeltaNet layer.
 
 It covers one delta-rule update per token (GDN) and several Householder updates
@@ -60,6 +61,7 @@ from vllm.models.mistral.mistral_large5.nvidia.gdp_log_decay import (
 )
 from vllm.models.mistral.mistral_large5.nvidia.sp_residual import call_row_parallel
 from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
 from vllm.third_party.flash_linear_attention.ops import (
     chunk_gated_delta_rule,
     fused_recurrent_gated_delta_rule,
@@ -187,6 +189,28 @@ def gated_delta_net_prefill(
 
     """
     num_householder = k.shape[2]
+    from vllm.models.mistral.mistral_large5.nvidia import gdp_fast_expand as _gfe
+
+    if _gfe.ENABLED and _gfe.supported(q, k):
+        # dev: q/k L2 norm fused into the expansion (same arithmetic as FLA's l2norm_fwd,
+        # on 1/3 of the q rows: the zero steps stay zero), v / g / beta as before.
+        q_n, k_n = _gfe.l2n_expand_qk(q, k)
+        num_tokens = k.shape[0]
+        expanded_g = g.new_zeros(num_tokens, num_householder, g.shape[1])
+        expanded_g[:, 0] = g
+        output, final_state = chunk_gated_delta_rule(
+            q=q_n,
+            k=k_n,
+            v=v.transpose(1, 2).flatten(0, 1).unsqueeze(0),
+            g=expanded_g.flatten(0, 1).unsqueeze(0),
+            beta=beta.transpose(1, 2).flatten(0, 1).unsqueeze(0),
+            initial_state=initial_state,
+            output_final_state=True,
+            cu_seqlens=_householder_step_offsets(cu_seqlens, num_householder),
+            use_qk_l2norm_in_kernel=False,
+        )
+        assert final_state is not None, "GDN kernel did not return its final state"
+        return output[0].unflatten(0, (-1, num_householder))[:, -1], final_state
     q, k, v, g, beta = _expand_householder_updates(q, k, v, g, beta)
     output, final_state = chunk_gated_delta_rule(
         q=q,
@@ -434,6 +458,30 @@ def new_state_checkpoints(
     )
 
 
+_WY_CKPT: tuple | None = None
+"""The last batch's checkpoint metadata and its WY chunk indices (device), shared by the layers."""
+
+
+def _wy_checkpoint_chunks(checkpoint, num_prefills: int, num_rows: int, num_householder: int):
+    """Per WY prefill sequence (num_rows, with zero-length padding rows) the 64-step chunk after which its state
+    is the checkpoint's (-1 for none), the checkpoint row of prefill sequence 0, and the number of rows."""
+    global _WY_CKPT
+    if _WY_CKPT is None or _WY_CKPT[0] is not checkpoint:
+        offsets = checkpoint.offsets
+        assert offsets is not None
+        first = len(offsets) - num_prefills
+        chunks = [-1] * num_rows
+        for i in range(num_prefills):
+            o = offsets[first + i]
+            if o:
+                assert (o * num_householder) % FLA_CHUNK_SIZE == 0, o
+                chunks[i] = o * num_householder // FLA_CHUNK_SIZE - 1
+        dev = checkpoint.checkpoint_offsets.device
+        _WY_CKPT = (checkpoint, torch.tensor(chunks, dtype=torch.int32).to(dev, non_blocking=True), first,
+                    len(offsets))
+    return _WY_CKPT[1], _WY_CKPT[2], _WY_CKPT[3]
+
+
 def gdp_prefill_checkpoint_alignment(
     vllm_config: VllmConfig, prefills_in_cudnn: bool
 ) -> int | None:
@@ -446,8 +494,14 @@ def gdp_prefill_checkpoint_alignment(
     It is not `get_mamba_prefill_checkpoint_grid`'s Mamba block: checkpoints sit
     on hash-block boundaries, which the chunk divides. A checkpoint off this
     grid is not taken, and the scheduler splits that prefill as before."""
-    if not vllm_config.cache_config.enable_prefix_caching or not prefills_in_cudnn:
+    if not vllm_config.cache_config.enable_prefix_caching:
         return None
+    if not prefills_in_cudnn:
+        # round 5: the WY prefill emits them too (VLLM_ML5_GDP_WY_CKPT=1)
+        from vllm.models.mistral.mistral_large5.nvidia import gdp_wy_prefill as _gwy
+
+        if not (_gwy.ENABLED and _gwy.CKPT):
+            return None
     return FLA_CHUNK_SIZE
 
 
@@ -1125,6 +1179,13 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 f"Expected an unquantized decay/beta weight, got {type(weight)}"
             )
             return _ll_bf16_linear(hidden_states, weight, LL_BF16_DISPATCH_MAX_TOKENS)
+        if (
+            _DB_GEMV
+            and hidden_states.dtype == torch.bfloat16
+            and 0 < hidden_states.shape[0] <= _DB_GEMV_MAX_M
+            and not isinstance(self.w_decay_beta, BaseLayerWithLoRA)
+        ):
+            return _db_gemv(hidden_states, self.w_decay_beta.weight)
         decay_beta, _ = self.w_decay_beta(hidden_states)
         return decay_beta
 
@@ -1379,6 +1440,16 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 window_slots,
             )
             return
+        if kv_out is None:
+            from vllm.models.mistral.mistral_large5.nvidia import gdp_dec_fused as _gdf
+
+            if _gdf.ENABLED:
+                _gdf.gdp_decode_fused(
+                    mixed_qkv, decay, beta_logits, self.A_log, self.dt_bias, self.decay_lower_bound, ssm_state,
+                    state_indices, query_start_loc, num_accepted_tokens, output,
+                    self.local_v_heads, self.head_k_dim, self.head_v_dim, self.num_householder,
+                )
+                return
         g, beta = self._gates(decay, beta_logits)
         output.copy_(
             gated_delta_net_decode(
@@ -1393,6 +1464,86 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 num_accepted_tokens,
             )
         )
+
+    def _prefill_conv_fused(
+        self,
+        metadata: GDNAttentionMetadata,
+        mixed_qkv: torch.Tensor,
+        decay: torch.Tensor,
+        beta: torch.Tensor,
+        output: torch.Tensor,
+        conv_state: torch.Tensor,
+        conv_weight: torch.Tensor,
+        ssm_state: torch.Tensor,
+    ) -> bool:
+        """round 7 (VLLM_ML5_GDP_CONV_FUSE=1): a prefill-only batch on the WY path with the causal
+        conv1d computed by the WY prep kernel from the raw projections (the same bf16 values as causal_conv1d_fn,
+        whose bias argument is None here too), then the conv states updated. False (nothing done) when it does not
+        apply."""
+        from vllm.models.mistral.mistral_large5.nvidia import gdp_wy_prefill as _gwy
+
+        if not (_gwy.CONV_FUSE and _gwy.ENABLED) or self.prefills_in_cudnn:
+            return False
+        num_tokens = mixed_qkv.shape[0]
+        w = conv_weight.reshape(conv_weight.shape[0], -1)
+        if (
+            num_tokens < _gwy.MIN_TOKENS
+            or w.shape[1] != 4
+            or w.stride(1) != 1
+            or mixed_qkv.stride(1) != 1
+            or conv_state.dtype != mixed_qkv.dtype
+            or conv_state.shape[2] < 3
+            or (conv_state.shape[2] != 3 and not _gwy.CONV_FUSE_SPEC)
+        ):
+            return False
+        prefill_indices = metadata.prefill_state_indices
+        prefill_has_state = metadata.prefill_has_initial_state
+        prefill_starts = metadata.prefill_query_start_loc
+        if prefill_indices is None or prefill_has_state is None or prefill_starts is None:
+            return False
+        q, k, v = self._split_qkv(mixed_qkv)
+        if not _gwy.supported(q, k, v, ssm_state, output):
+            return False
+        checkpoint = metadata.checkpoint if self._exports_checkpoints else None
+        ck_chunks = ck_states = None
+        ck_row0 = 0
+        if checkpoint is not None:
+            ck_chunks, ck_row0, ck_nrows = _wy_checkpoint_chunks(
+                checkpoint, metadata.num_prefills, prefill_starts.shape[0] - 1, k.shape[2]
+            )
+            ck_states = ssm_state.new_empty(ck_nrows, *ssm_state.shape[1:])
+        _gwy.gdp_wy_prefill(
+            q,
+            k,
+            v,
+            decay,
+            self._beta_logits(beta),
+            self.A_log,
+            self.dt_bias,
+            self.decay_lower_bound,
+            ssm_state,
+            prefill_indices,
+            prefill_has_state,
+            prefill_starts,
+            output,
+            ckpt_chunks=ck_chunks,
+            ckpt_states=ck_states,
+            ckpt_row0=ck_row0,
+            conv=(w, conv_state),
+        )
+        _gwy.conv_state_update(
+            mixed_qkv, conv_state, prefill_indices, prefill_has_state, prefill_starts
+        )
+        if checkpoint is not None:
+            self._checkpoint_exporter.export(
+                checkpoint,
+                raw_qkv=mixed_qkv,
+                conv_state=conv_state,
+                cu_seqlens=metadata.non_spec_query_start_loc,
+                recurrent_checkpoint=ck_states,
+                recurrent_state=ssm_state,
+            )
+        return True
 
     def _forward_non_spec(
         self,
@@ -1413,6 +1564,14 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         query_start_loc = metadata.non_spec_query_start_loc
         assert state_indices is not None and query_start_loc is not None
 
+        if (
+            metadata.num_prefills
+            and metadata.num_decode_tokens == 0
+            and self._prefill_conv_fused(
+                metadata, mixed_qkv, decay, beta, output, conv_state, conv_weight, ssm_state
+            )
+        ):
+            return
         if metadata.num_prefills:
             mixed_qkv = causal_conv1d_fn(
                 mixed_qkv.transpose(0, 1),
@@ -1506,6 +1665,58 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                         ),
                     )
                 return
+            from vllm.models.mistral.mistral_large5.nvidia import (
+                gdp_wy_prefill as _gwy,
+            )
+
+            checkpoint = metadata.checkpoint if self._exports_checkpoints else None
+            wy_ok = (
+                _gwy.ENABLED
+                and num_tokens - num_decode_tokens >= _gwy.MIN_TOKENS
+                and _gwy.supported(
+                    q[num_decode_tokens:], k, v, ssm_state, output[num_decode_tokens:]
+                )
+            )
+            if checkpoint is not None and not wy_ok:
+                raise RuntimeError("GDP WY checkpoints requested but the WY prefill cannot run this batch")
+            if wy_ok:
+                ck_chunks = ck_states = None
+                ck_row0 = 0
+                if checkpoint is not None:
+                    ck_chunks, ck_row0, ck_nrows = _wy_checkpoint_chunks(
+                        checkpoint, metadata.num_prefills, prefill_starts.shape[0] - 1, k.shape[2]
+                    )
+                    ck_states = ssm_state.new_empty(ck_nrows, *ssm_state.shape[1:])
+                # dev: Householder steps kept per token (no expansion),
+                # gates / L2 norms in-kernel, states read and written in the pool.
+                _gwy.gdp_wy_prefill(
+                    q[num_decode_tokens:],
+                    k[num_decode_tokens:],
+                    v[num_decode_tokens:],
+                    decay[num_decode_tokens:],
+                    beta_logits[num_decode_tokens:],
+                    self.A_log,
+                    self.dt_bias,
+                    self.decay_lower_bound,
+                    ssm_state,
+                    prefill_indices,
+                    prefill_has_state,
+                    prefill_starts,
+                    output[num_decode_tokens:],
+                    ckpt_chunks=ck_chunks,
+                    ckpt_states=ck_states,
+                    ckpt_row0=ck_row0,
+                )
+                if checkpoint is not None:
+                    self._checkpoint_exporter.export(
+                        checkpoint,
+                        raw_qkv=conv_input,
+                        conv_state=conv_state,
+                        cu_seqlens=query_start_loc,
+                        recurrent_checkpoint=ck_states,
+                        recurrent_state=ssm_state,
+                    )
+                return
             initial_state = ssm_state[prefill_indices]
             initial_state[~prefill_has_state] = 0
             g, beta = self._gates(
@@ -1520,6 +1731,42 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 initial_state,
                 prefill_starts,
             )
+            if _gwy.SHADOW and _gwy.supported(
+                q[num_decode_tokens:], k, v, ssm_state, output[num_decode_tokens:]
+            ):
+                # diagnostics: run the WY kernel on a copy of the pool, compare, keep FLA's result
+                _gwy.shadow_capture(
+                    self.prefix, q[num_decode_tokens:], k[num_decode_tokens:],
+                    v[num_decode_tokens:], decay[num_decode_tokens:],
+                    beta_logits[num_decode_tokens:], self.A_log, self.dt_bias,
+                    initial_state, prefill_has_state, prefill_starts,
+                    prefill_output, final_state,
+                )
+                # a pool of just the batch's rows (the real pool is GBs)
+                pool = ssm_state[prefill_indices].clone()
+                rows = torch.arange(
+                    pool.shape[0], device=pool.device, dtype=torch.int32
+                )
+                wy_out = torch.empty_like(prefill_output)
+                _gwy.gdp_wy_prefill(
+                    q[num_decode_tokens:],
+                    k[num_decode_tokens:],
+                    v[num_decode_tokens:],
+                    decay[num_decode_tokens:],
+                    beta_logits[num_decode_tokens:],
+                    self.A_log,
+                    self.dt_bias,
+                    self.decay_lower_bound,
+                    pool,
+                    rows,
+                    prefill_has_state,
+                    prefill_starts,
+                    wy_out,
+                )
+                _gwy.shadow_report(
+                    self.prefix, prefill_output, wy_out,
+                    final_state, pool, prefill_starts,
+                )
             output[num_decode_tokens:] = prefill_output
             ssm_state[prefill_indices] = final_state.to(ssm_state.dtype)
 
@@ -1569,7 +1816,10 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         )
         # In the compiled graph: the norm's custom op still picks its launch
         # configuration from the batch size at run time.
-        output, _ = call_row_parallel(self.o_proj, self.o_norm(output, gate))
+        # round 10 (VLLM_ML5_GATED_HQ): o_norm writes o_proj's MXFP8 input itself
+        from vllm.models.mistral.mistral_large5.nvidia import gated_hq as _ghq
+
+        output, _ = call_row_parallel(self.o_proj, _ghq.o_norm_input(self.o_norm, output, gate, self.o_proj))
         return output
 
 
@@ -1620,6 +1870,18 @@ direct_register_custom_op(
     op_func=mistral_large5_gdp_attention,
     mutates_args=["output"],
 )
+
+
+# VLLM_ML5_DB_GEMV=1 -> decay/beta projection of <= VLLM_ML5_DB_GEMV_MAX_M tokens with a split-N
+# Triton GEMV (fp32 accumulation, bf16 output like cuBLAS; deterministic) instead of cuBLAS's 16x16 wmma kernel.
+_DB_GEMV = os.environ.get("VLLM_ML5_DB_GEMV", "0") == "1"
+_DB_GEMV_MAX_M = int(os.environ.get("VLLM_ML5_DB_GEMV_MAX_M", "4"))
+
+
+def _db_gemv(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    from vllm.models.mistral.mistral_large5.nvidia.small_gemv import small_gemv
+
+    return small_gemv(x, weight, torch.bfloat16)
 
 
 def _ll_bf16_linear(

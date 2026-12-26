@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified in 2026 by NemoChonk GB10 contributors for NVIDIA GB10 serving; see NOTICE.
 """Prepare and execute Humming linear layers."""
 
 import json
@@ -239,6 +240,7 @@ def apply_humming_linear(
     layer_config: "LayerConfig",
     compute_config: str,
     locks: torch.Tensor,
+    tuning_config: str | None = None,
 ) -> torch.Tensor:
     from vllm.utils.humming import humming_forward
 
@@ -247,6 +249,11 @@ def apply_humming_linear(
     input_scale_2 = (
         get_live_param(layer, "input_scale_2") if mode.has_secondary_scale else None
     )
+    if getattr(x, "hq_mode", 0) == 2:
+        # round 9: MXFP8 rows already in process_input's layout (ML5 wide_hq.HummingQAct)
+        input_scale = x.scale.view(torch.int32)
+        input_scale_2 = None
+        x = x.data
     flatten_inputs = x.reshape(-1, x.size(-1))
     output = humming_forward(
         layer_config,
@@ -261,5 +268,6 @@ def apply_humming_linear(
         hadamard_block_size=layer.weight_schema.hadamard_block_size,
         locks=locks,
         compute_config=compute_config,
+        tuning_config=tuning_config,
     )
     return output.view(*x.shape[:-1], output.size(-1))

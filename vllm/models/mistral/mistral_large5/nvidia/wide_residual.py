@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified in 2026 by NemoChonk GB10 contributors for NVIDIA GB10 serving; see NOTICE.
 """Wide residual streams for ML5: fused write + read + RMSNorm (+ MXFP8 quant)."""
 
 from typing import NamedTuple, Protocol
@@ -19,6 +20,16 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.models.mistral.mistral_large5.nvidia import wide_hq as _hq
+
+# round 12: VLLM_ML5_NO_PDL=wide_hq,wide_res,mlp -> these Triton kernels launch without PDL
+# (a PDL launch keeps its CTAs resident, waiting, next to the running GEMM)
+_NO_PDL = frozenset(__import__("os").environ.get("VLLM_ML5_NO_PDL", "").split(","))
+
+
+# dev tuning knob (bench/bench_wide.py): 0 = the original num_warps. A different warp count changes
+# the RMSNorm reduction order (not bit-identical), so it stays 0 unless the A/B says otherwise.
+WIDE_NUM_WARPS = int(__import__("os").environ.get("VLLM_ML5_WIDE_NUM_WARPS", "0"))
 
 
 class IntermediateTensorsFactory(Protocol):
@@ -416,8 +427,8 @@ def _fused_wide_write_read_rms_norm(
         QUANTIZE2=read2 and quantize2,
         WRITE=write,
         EXTRA_UPDATE=extra_update is not None,
-        launch_pdl=current_platform.is_arch_support_pdl(),
-        num_warps=min(max(block_size // 256, 4), 16),
+        launch_pdl=current_platform.is_arch_support_pdl() and "wide_res" not in _NO_PDL,
+        num_warps=WIDE_NUM_WARPS or min(max(block_size // 256, 4), 16),
         enable_fp_fusion=False,
     )
     return outputs
@@ -533,6 +544,17 @@ def wide_reads(
         and get_input_quant_key(r.linear) == kMxfp8Dynamic
         for r in reads
     ]
+    # round 9: the norm writes the next linear's Humming input itself (VLLM_ML5_WIDE_HQ)
+    if (
+        _hq.HQ
+        and not any(quantize)
+        and not (connection is not None and reduce_update)
+        and weight.dtype == torch.bfloat16
+        and weight.shape[0] % 128 == 0
+    ):
+        modes = [_hq.mode_of(r.linear) for r in reads]
+        if any(m for m, _ in modes):
+            return _hq.wide_reads_hq(streams, reads, connection, update, extra_update, modes)
     store_normed = [
         r.store_normed or not q for r, q in zip(reads, quantize, strict=True)
     ]

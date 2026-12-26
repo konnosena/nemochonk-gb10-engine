@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified in 2026 by NemoChonk GB10 contributors for NVIDIA GB10 serving; see NOTICE.
+# Includes modifications Copyright 2026 Tech2wild, licensed under the Apache License,
+# Version 2.0; see NOTICE.
 
 """Linear kernels, grouped by quantization scheme (`fp8`, `int8`, `mxfp4`, ...),
 and their selectors. Import kernels from here rather than from the scheme
@@ -1409,6 +1412,10 @@ def init_nvfp4_linear_kernel(
         elif not prefers_humming(compute_capability):
             force_kernel = MarlinNvFp4LinearKernel
 
+    if force_kernel is not None and force_kernel.__name__ in (
+        envs.VLLM_DISABLED_KERNELS or []
+    ):
+        force_kernel = None
     if force_kernel is not None:
         if use_a16 and force_kernel not in a16_kernels:
             raise ValueError(f"{force_kernel.__name__} does not support W4A16")

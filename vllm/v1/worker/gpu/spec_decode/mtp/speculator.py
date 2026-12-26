@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified in 2026 by NemoChonk GB10 contributors for NVIDIA GB10 serving; see NOTICE.
 
 import torch.nn as nn
 
@@ -18,6 +19,16 @@ class MTPSpeculator(TargetDependentARSpeculator):
         target_attn_layer_names: set[str],
     ) -> nn.Module:
         draft_model = load_eagle_model(target_model, self.vllm_config)
+        if getattr(draft_model, "fc_3tap", None) is not None:
+            # 3-tap overlay reads the target's hidden-state taps (VLLM_ML5_MTP_TAPS=1)
+            taps = next((m.mtp_taps for m in target_model.modules() if getattr(m, "mtp_taps", None) is not None), None)
+            if taps is None:
+                raise RuntimeError("VLLM_ML5_MTP_OVERLAY with mtp_fc_3tap needs VLLM_ML5_MTP_TAPS=1")
+            draft_model.target_taps = taps
+        for m in target_model.modules():
+            if getattr(m, "logits_int4_draft", None) is not None:
+                draft_model.draft_head = (m.logits_int4_draft, m.draft_vocab_ids)
+                break
         if hasattr(draft_model.model, "set_prefill_rows"):
             # bind before capture; replay reads the indices updated in place
             # by prepare_prefill_inputs, including rejected and padded rows.

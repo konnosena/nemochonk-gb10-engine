@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified in 2026 by NemoChonk GB10 contributors for NVIDIA GB10 serving; see NOTICE.
 """Online lm_head quantization: weight-only methods for the model's own
 lm_head, selected by a `quantization_config.targets` pattern naming it, and
 private quantized copies of an already-loaded lm_head for speculative-decoding
@@ -170,6 +171,11 @@ class OnlineLMHeadMethodBase(OnlineLinearBase):
         tied = getattr(layer, "online_lm_head_tied_weight", False)
         weight = self.get_weight_for_quantization(layer)
         n, k = weight.shape
+        # round 12: the 262144-row head's quantization + kernel repack stage ~20 GB of temporaries;
+        # return the allocator's cached blocks first and after, so unified memory (MemAvailable) does not dip by 40+ GB
+        big = n * k >= (1 << 28) and weight.is_cuda
+        if big:
+            torch.cuda.empty_cache()
         packed, scales, zero_points = self.quantize(weight)
         pack_factor = 32 // self.weight_type.size_bits
         if tied:
@@ -240,6 +246,8 @@ class OnlineLMHeadMethodBase(OnlineLinearBase):
         )
         self.kernel.process_weights_after_loading(layer)
         self.release_requantization_source_weights(layer)
+        if big:
+            torch.cuda.empty_cache()
         logger.info_once(
             "Quantized the lm_head to %s (%d x %d per rank) with %s.",
             self.scheme,

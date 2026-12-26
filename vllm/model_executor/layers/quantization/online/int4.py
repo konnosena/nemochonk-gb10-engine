@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified in 2026 by NemoChonk GB10 contributors for NVIDIA GB10 serving; see NOTICE.
+# Includes modifications Copyright 2026 Tech2wild, licensed under the Apache License,
+# Version 2.0; see NOTICE.
 """Online int4 weight-only quantization.
 
 `Int4PerGroup32AsymLMHeadMethod` quantizes an fp16/bf16 lm_head at load time
@@ -59,6 +62,11 @@ _PACK_FACTOR = 8
 _MOE_QUANT_CHUNK_VALUES = 1 << 27
 
 
+def _int4_mse_clip_enabled() -> bool:
+    import os
+    return os.environ.get("VLLM_ML5_INT4_MSE_CLIP", "1").lower() in ("1", "true")
+
+
 def quantize_int4_per_group_asym(
     weight: torch.Tensor, group_size: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -73,19 +81,49 @@ def quantize_int4_per_group_asym(
     groups = weight.float().view(n, k // group_size, group_size)
     w_min = groups.amin(dim=-1).clamp(max=0)
     w_max = groups.amax(dim=-1).clamp(min=0)
-    # Round against the stored scale, so the codes match what the kernel
-    # dequantizes.
-    scale = (
-        ((w_max - w_min) / _UINT4_MAX)
-        .clamp(min=torch.finfo(weight.dtype).tiny)
-        .to(weight.dtype)
+    tiny = torch.finfo(weight.dtype).tiny
+    if not _int4_mse_clip_enabled():
+        scale = ((w_max - w_min) / _UINT4_MAX).clamp(min=tiny).to(weight.dtype)
+        scale_f = scale.float()
+        zero_point = (-w_min / scale_f).round().clamp(0, _UINT4_MAX)
+        codes = (
+            (groups / scale_f.unsqueeze(-1)).round() + zero_point.unsqueeze(-1)
+        ).clamp(0, _UINT4_MAX)
+        return codes.to(torch.uint8).view(n, k), scale, zero_point.to(torch.uint8)
+
+    # MSE-optimal per-group range shrinking: slashes outlier-driven KL at zero runtime cost.
+    best_err = None
+    best_scale = None
+    best_zp = None
+    best_codes = None
+    for shrink in (1.0, 0.96, 0.92, 0.88, 0.84, 0.80, 0.76):
+        lo = w_min * shrink
+        hi = w_max * shrink
+        scale = ((hi - lo) / _UINT4_MAX).clamp(min=tiny).to(weight.dtype)
+        scale_f = scale.float()
+        zp = (-lo / scale_f).round().clamp(0, _UINT4_MAX)
+        codes = ((groups / scale_f.unsqueeze(-1)).round() + zp.unsqueeze(-1)).clamp(
+            0, _UINT4_MAX
+        )
+        deq = (codes - zp.unsqueeze(-1)) * scale_f.unsqueeze(-1)
+        err = (groups - deq).square().sum(dim=-1)
+        if best_err is None:
+            best_err = err
+            best_scale = scale
+            best_zp = zp
+            best_codes = codes
+        else:
+            better = err < best_err
+            best_err = torch.where(better, err, best_err)
+            best_scale = torch.where(better, scale, best_scale)
+            best_zp = torch.where(better, zp, best_zp)
+            best_codes = torch.where(better.unsqueeze(-1), codes, best_codes)
+    assert best_codes is not None and best_scale is not None and best_zp is not None
+    return (
+        best_codes.to(torch.uint8).view(n, k),
+        best_scale,
+        best_zp.to(torch.uint8),
     )
-    scale_f = scale.float()
-    zero_point = (-w_min / scale_f).round().clamp(0, _UINT4_MAX)
-    codes = ((groups / scale_f.unsqueeze(-1)).round() + zero_point.unsqueeze(-1)).clamp(
-        0, _UINT4_MAX
-    )
-    return codes.to(torch.uint8).view(n, k), scale, zero_point.to(torch.uint8)
 
 
 @torch.no_grad()
@@ -179,6 +217,36 @@ class Int4PerGroup32AsymLMHeadMethod(OnlineLMHeadMethodBase):
         self, weight: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return quantize_int4_to_mp_layout(weight, self.group_size)
+
+
+class Int4PerGroup16AsymLMHeadMethod(Int4PerGroup32AsymLMHeadMethod):
+    """Weight-only asymmetric uint4 linear method, group size 16."""
+
+    scheme = "int4_per_group_16_asym"
+    group_size = 16
+    k_align = 16
+
+
+# round 12: larger groups for the ML5 decode trunk / heads (VLLM_ML5_INT4_GROUP_SIZE=64 / 128): the
+# bf16 scale + uint4 zero point per group are 15.6% of the INT4 bytes at g32, 7.8% at g64, 3.9% at g128.
+class Int4PerGroup64AsymLMHeadMethod(Int4PerGroup32AsymLMHeadMethod):
+    """Weight-only asymmetric uint4 linear method, group size 64."""
+
+    scheme = "int4_per_group_64_asym"
+    group_size = 64
+    k_align = 64
+
+
+class Int4PerGroup128AsymLMHeadMethod(Int4PerGroup32AsymLMHeadMethod):
+    """Weight-only asymmetric uint4 linear method, group size 128."""
+
+    scheme = "int4_per_group_128_asym"
+    group_size = 128
+    k_align = 128
+
+
+INT4_ASYM_BY_GROUP = {16: Int4PerGroup16AsymLMHeadMethod, 32: Int4PerGroup32AsymLMHeadMethod,
+                      64: Int4PerGroup64AsymLMHeadMethod, 128: Int4PerGroup128AsymLMHeadMethod}
 
 
 class Int4PerGroup32OnlineMoEMethod(OnlineMoEMethodBase):

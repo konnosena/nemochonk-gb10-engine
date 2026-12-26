@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # SPDX-FileCopyrightText: Songlin Yang, Yu Zhang
+# Modified in 2026 by NemoChonk GB10 contributors for NVIDIA GB10 serving; see NOTICE.
 #
 # This file contains code copied from the flash-linear-attention project.
 # The original source code was licensed under the MIT license and included
@@ -218,7 +219,13 @@ def merge_16x16_to_32x32_inverse_kernel(
 @triton.autotune(
     configs=[
         triton.Config({}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in [2, 4, 8]
+        # dev (diagnostics): FLA_SOLVE_TRIL_WARPS pins the pick; the
+        # picks round differently
+        for num_warps in (
+            [int(os.environ["FLA_SOLVE_TRIL_WARPS"])]
+            if os.environ.get("FLA_SOLVE_TRIL_WARPS")
+            else [2, 4, 8]
+        )
         for num_stages in [2, 3, 4, 5]
     ],
     key=["H", "BT", "IS_VARLEN"],

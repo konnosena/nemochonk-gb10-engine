@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified in 2026 by NemoChonk GB10 contributors for NVIDIA GB10 serving; see NOTICE.
 from typing import Any
 
 import torch
@@ -18,6 +19,9 @@ from vllm.v1.worker.gpu.spec_decode.autoregressive.speculator import (
     AutoRegressiveSpeculator,
 )
 from vllm.v1.worker.utils import AttentionGroup, get_uniform_decode_token_count
+
+
+_SKIP_K0 = __import__("os").environ.get("VLLM_SPEC_SKIP_K0", "0") == "1"
 
 
 class TargetDependentARSpeculator(AutoRegressiveSpeculator):
@@ -131,6 +135,20 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         num_reqs = input_batch.num_reqs
         if num_speculative_tokens is None:
             num_speculative_tokens = self.num_speculative_steps
+        if (
+            num_speculative_tokens == 0
+            and _SKIP_K0
+            and not dummy_run
+            and not is_profile
+            and int(input_batch.num_scheduled_tokens[:num_reqs].max()) <= 1
+        ):
+            # (VLLM_SPEC_SKIP_K0=1): a pure one-token decode step without drafts (dynamic SD at
+            # high batch) skips the drafter instead of a draft forward that only refreshes the drafter KV. Steps
+            # with prompt tokens still run it, so prompts always reach the drafter KV; decode positions of such
+            # steps keep a stale drafter KV entry (draft quality only: the target verifies every token, so the
+            # outputs stay exact).
+            self.draft_tokens[:num_reqs].fill_(-1)
+            return self.draft_tokens[:num_reqs]
         num_tokens = input_batch.num_tokens
         num_tokens_padded = input_batch.num_tokens_after_padding
         max_query_len = input_batch.num_scheduled_tokens.max()
@@ -152,6 +170,9 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             )
         else:
             hidden_states = last_hidden_states
+            fuse = getattr(self.model, "fuse_target_hidden", None)
+            if fuse is not None:
+                hidden_states = fuse(hidden_states)
         self._copy_request_inputs(
             num_reqs,
             input_batch.idx_mapping,

@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified in 2026 by NemoChonk GB10 contributors for NVIDIA GB10 serving; see NOTICE.
 from functools import cache
 
 import torch
+
+from vllm.triton_utils import tl, triton
 from torch.nn.parameter import Parameter
 
 import vllm._custom_ops as ops
@@ -20,6 +23,117 @@ from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 
 logger = init_logger(__name__)
+
+# round 4 (default off): VLLM_ML5_ROUTER_X3=1 -> on family-120 Blackwell (GB10), calls with
+# >= VLLM_ML5_ROUTER_X3_MIN_TOKENS bf16 rows compute the fp32-weight router GEMM as three bf16 GEMMs with fp32
+# accumulation (W = hi + mid + lo, an exact split of every normal fp32 value; x is bf16 so each product is exact)
+# instead of the fp32 SIMT GEMM. Decode (CUDA-graph sizes <= 128 tokens) keeps the fp32 path.
+import os as _os
+
+_ROUTER_X3 = _os.environ.get("VLLM_ML5_ROUTER_X3", "0").lower() in ("1", "true")
+_ROUTER_X3_MIN_TOKENS = int(_os.environ.get("VLLM_ML5_ROUTER_X3_MIN_TOKENS", "1024"))
+# round 8: VLLM_ML5_ROUTER_X3_STACK=1 -> the three bf16 GEMMs run as one GEMM against the stacked
+# [3E, K] weight (fp32 out), then (hi + mid) + lo per row: same products, one launch, x read once.
+_ROUTER_X3_STACK = _os.environ.get("VLLM_ML5_ROUTER_X3_STACK", "0").lower() in ("1", "true")
+_ROUTER_X3_STACK_MIN = int(_os.environ.get("VLLM_ML5_ROUTER_X3_STACK_MIN_TOKENS", "4096"))  # large prefill chunks only
+if _ROUTER_X3 and _ROUTER_X3_MIN_TOKENS <= 128:
+    raise ValueError("VLLM_ML5_ROUTER_X3_MIN_TOKENS must stay above the 128-token CUDA-graph sizes")
+
+
+def _split_fp32_to_3bf16(w: torch.Tensor) -> torch.Tensor:
+    """[3, *w.shape] bf16 with hi + mid + lo == w exactly for normal fp32 values (truncation splits)."""
+    hi = (w.view(torch.int32) & -65536).view(torch.float32)
+    r = w - hi
+    mid = (r.view(torch.int32) & -65536).view(torch.float32)
+    lo = r - mid
+    return torch.stack([hi, mid, lo]).to(torch.bfloat16)
+
+
+_X3_REGISTRY: list = []
+
+# round 12: VLLM_ML5_ROUTER_BF16=1 (default) -> the checkpoint stores the router weight in bf16 and
+# vLLM widens it to fp32, so the bf16x3 split has hi == w and mid == lo == 0. When that holds (checked once per layer,
+# eagerly before CUDA-graph capture), decode GEMVs of <= VLLM_ML5_ROUTER_BF16_MAX_M rows read the bf16 hi plane (half
+# the bytes, same fp32 products, fp32 accumulation) and prefill runs one bf16 GEMM instead of three (the dropped two
+# only added exact zeros). Memory: the bf16 weight is the hi plane of the split; the two zero planes are dropped.
+_ROUTER_BF16 = _os.environ.get("VLLM_ML5_ROUTER_BF16", "1") == "1"
+_ROUTER_BF16_MAX_M = int(_os.environ.get("VLLM_ML5_ROUTER_BF16_MAX_M", "32") or 0)
+
+
+def _ensure_x3(layer) -> torch.Tensor:
+    w3 = layer._x3_weight
+    if w3 is None:
+        w3 = _split_fp32_to_3bf16(layer.weight.data)
+        layer._x3_weight = w3
+        if _ROUTER_BF16 and not torch.cuda.is_current_stream_capturing():
+            exact = not bool(w3[1:].any().item())
+            if exact:  # the two zero planes are never read: keep the hi plane only
+                w3 = w3[:1].clone()
+                layer._x3_weight = w3
+                layer._w_bf16 = w3[0]
+            logger.info_once("VLLM_ML5_ROUTER_BF16: router weight exact in bf16: %s", exact)
+    return w3
+
+
+def router_bf16_prepare() -> int:
+    """Eager, before CUDA-graph capture (jit_precompile): bf16x3 split + exactness check for every GB10 router."""
+    n = 0
+    for layer in _X3_REGISTRY:
+        _ensure_x3(layer)
+        n += layer._w_bf16 is not None
+    return n
+
+# VLLM_ML5_ROUTER_GEMV_MAX_M=n (default 0 = off) -> GB10 router GEMMs of 1..n bf16 rows as a Triton
+# fp32 GEMV (bf16 x widened exactly, fp32 weight, fp32 FMA accumulation; only the summation order differs from
+# cuBLAS fp32) reading x in place: no bf16->fp32 copy kernel, and the weight streamed at full bandwidth also for
+# M = 2..16 (cuBLAS's gemmSN takes ~38 us at M = 3 for a 6.3 MB weight vs ~28 us gemvx at M = 1).
+_ROUTER_GEMV_MAX_M = int(_os.environ.get("VLLM_ML5_ROUTER_GEMV_MAX_M", "0") or 0)
+_ROUTER_SPLIT_MAX_M = int(_os.environ.get("VLLM_ML5_ROUTER_SPLIT_MAX_M", "0") or 0)
+
+
+def _router_gemv(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    from vllm.models.mistral.mistral_large5.nvidia.small_gemv import small_gemv
+
+    return small_gemv(x, w, torch.float32)
+
+
+def _router_x3_impl(x: torch.Tensor, key: int) -> torch.Tensor:
+    # The fp32-vs-bf16x3 choice depends on the row count: made inside one opaque custom op, since vLLM's
+    # torch.compile would specialize a Python branch on the symbolic batch size at trace time.
+    layer = _X3_REGISTRY[key]
+    w = layer.weight
+    wb = layer._w_bf16
+    if wb is not None and 0 < x.shape[0] <= _ROUTER_BF16_MAX_M:
+        from vllm.models.mistral.mistral_large5.nvidia.small_gemv import router_gemv_bf16
+
+        return router_gemv_bf16(x, wb)
+    if 0 < x.shape[0] <= _ROUTER_GEMV_MAX_M and x.stride(-1) == 1:
+        return _router_gemv(x, w)
+    if _ROUTER_GEMV_MAX_M > 0 and 0 < x.shape[0] <= _ROUTER_SPLIT_MAX_M and w.dtype == torch.float32:
+        # round 12: one pass over the fp32 weight for up to 32 decode rows (small_gemv)
+        from vllm.models.mistral.mistral_large5.nvidia.small_gemv import router_gemv_split
+
+        return router_gemv_split(x, w)
+    if x.shape[0] < _ROUTER_X3_MIN_TOKENS:
+        return torch.nn.functional.linear(x.to(w.dtype), w)
+    if layer._x3_weight is None:
+        logger.info_once("VLLM_ML5_ROUTER_X3: bf16x3 router GEMM for >= %d tokens (stacked %s)",
+                         _ROUTER_X3_MIN_TOKENS, _ROUTER_X3_STACK)
+    w3 = _ensure_x3(layer)
+    if layer._w_bf16 is not None:
+        return torch.mm(x, layer._w_bf16.T, out_dtype=torch.float32)
+    if _ROUTER_X3_STACK and x.shape[0] >= _ROUTER_X3_STACK_MIN:
+        n = w.shape[0]
+        w3 = w3.view(3 * n, w3.shape[-1])  # [3, E, K] contiguous
+        # [T, 3, E] summed over the split: bit-identical to the three accumulating GEMMs (bench/t_router.py)
+        return torch.mm(x, w3.T, out_dtype=torch.float32).view(x.shape[0], 3, n).sum(1)
+    out = torch.mm(x, w3[0].T, out_dtype=torch.float32)
+    out = torch.addmm(out, x, w3[1].T, out_dtype=torch.float32)
+    return torch.addmm(out, x, w3[2].T, out_dtype=torch.float32)
+
+
+def _router_x3_fake(x: torch.Tensor, key: int) -> torch.Tensor:
+    return x.new_empty((x.shape[0], _X3_REGISTRY[key].weight.shape[0]), dtype=torch.float32)
 
 
 @PluggableLayer.register("gate_linear")
@@ -189,6 +303,21 @@ class GateLinear(ReplicatedLinear):
             assert isinstance(self.quant_method, UnquantizedLinearMethod)
             self.quant_method = _GateLinearMethod()
             logger.info_once("Enabled ROCm BF16x3 router GEMM.")
+
+        self._x3_key = -1
+        self._x3_weight = None
+        self._w_bf16 = None
+        if (
+            _ROUTER_X3
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability_family(120)
+            and self.is_unquantized
+            and not bias
+            and not batch_invariant
+            and self.weight.dtype == torch.float32
+        ):
+            self._x3_key = len(_X3_REGISTRY)
+            _X3_REGISTRY.append(self)
 
         # cuteDSL ll_bf16_gemm/ll_fp32w_gemm eligibility. Any dims supported, but
         # SM90+ required because:
@@ -374,6 +503,13 @@ class GateLinear(ReplicatedLinear):
 
                 output = bf16x3_router_gemm(x, self.weight)
             return self._return(output)
+
+        # GB10 prefill: bf16x3 split of the fp32 weight (see _ROUTER_X3)
+        if self._x3_key >= 0 and x.dtype == torch.bfloat16 and x.dim() == 2 and self.out_dtype in (
+            None,
+            torch.float32,
+        ):
+            return self._return(_router_x3_op(x, self._x3_key))
 
         # Tier 6: cuBLAS bf16→fp32
         if self.allow_cublas_router_gemm and x.dtype == torch.bfloat16:
@@ -605,3 +741,9 @@ direct_register_custom_op(
     op_func=fp32_router_gemm_dispatch_impl,
     fake_impl=fp32_router_gemm_dispatch_fake,
 )
+
+
+direct_register_custom_op("ml5_router_x3", _router_x3_impl, fake_impl=_router_x3_fake)
+from vllm.utils.torch_utils import eager_bypass_custom_op as _eager_bypass_custom_op  # noqa: E402
+
+_router_x3_op = _eager_bypass_custom_op("ml5_router_x3", _router_x3_impl)

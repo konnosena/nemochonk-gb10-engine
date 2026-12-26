@@ -1,7 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Adaptive verification for DSpark speculative decoding."""
+# Modified in 2026 by NemoChonk GB10 contributors for NVIDIA GB10 serving; see NOTICE.
+"""Adaptive verification for DSpark speculative decoding.
 
+VLLM_ADAPTIVE_VERIFICATION_PROFILE_RANDOM=1 (default 0) profiles the step costs
+with random token ids. Identical dummy tokens all route to the same experts,
+which hides most of an MoE target's cost per verified token.
+"""
+
+import os
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING
@@ -26,6 +33,9 @@ from vllm.v1.worker.gpu.attn_utils import (
 
 logger = init_logger(__name__)
 _PROFILE_REPLAYS = 5
+_PROFILE_RANDOM = (
+    os.environ.get("VLLM_ADAPTIVE_VERIFICATION_PROFILE_RANDOM", "0") == "1"
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -334,6 +344,7 @@ class AdaptiveVerificationManager:
                 yield {
                     "num_tokens": num_tokens,
                     "context_len": envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN,
+                    "randomize_inputs": _PROFILE_RANDOM,
                 }
 
     def set_initial_cost_curves(self, samples: list[StepTimingSample]) -> None:

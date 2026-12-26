@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified in 2026 by NemoChonk GB10 contributors for NVIDIA GB10 serving; see NOTICE.
 from dataclasses import dataclass
 from typing import Any
 
@@ -1086,6 +1087,16 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             fp4_cache=self.indexer_uses_fp4,
             full_context=self.use_pcp or self.dcp_world_size == 1,
         )
+        # VLLM_IDX_FUSED_TOPK=1 (round 7): the fused indexer prefill
+        # (sparse_attn_indexer._fidx_topk_prefill) writes no logits either, so its
+        # chunks are planned the same way (rows bounded by FUSED_MQA_TOPK_MAX_ROWS).
+        if (
+            __import__("os").environ.get("VLLM_IDX_FUSED_TOPK", "0") == "1"
+            and not self.indexer_uses_fp4
+            and self.dcp_world_size == 1
+            and not self.use_pcp
+        ):
+            self.fused_mqa_topk_eligible = True
 
         next_n = self.num_speculative_tokens + 1
         self.decode_threshold = next_n

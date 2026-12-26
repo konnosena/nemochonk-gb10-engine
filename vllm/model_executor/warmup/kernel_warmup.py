@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified in 2026 by NemoChonk GB10 contributors for NVIDIA GB10 serving; see NOTICE.
 """Warmup kernels used during model execution.
 This is useful specifically for JIT'ed kernels as we don't want JIT'ing to
 happen during model execution.
@@ -369,6 +370,13 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
     flashinfer_sparse_mla_decode_autotune_warmup(worker)
     deepseek_v4_sparse_mla_attention_warmup(worker)
     step5_dsa_warmup(worker)
+    # round 11: ML5 Triton kernel variants the first requests used to compile mid-serving
+    try:
+        from vllm.models.mistral.mistral_large5.nvidia.jit_precompile import precompile as _ml5_precompile
+
+        _ml5_precompile(worker)
+    except Exception as e:  # noqa: BLE001 - a warmup must not stop the engine
+        logger.warning("VLLM_ML5_JIT_PRECOMPILE failed: %s: %s", type(e).__name__, e)
 
     # Deep GEMM warmup
     do_deep_gemm_warmup = (

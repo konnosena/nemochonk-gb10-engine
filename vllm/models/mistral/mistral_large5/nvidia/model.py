@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified in 2026 by NemoChonk GB10 contributors for NVIDIA GB10 serving; see NOTICE.
+# Includes modifications Copyright 2026 Tech2wild, licensed under the Apache License,
+# Version 2.0; see NOTICE.
 """vLLM-native Mistral Large 5 (ML5) model implementation for NVIDIA GPUs.
 
 Implements ML5's hybrid architecture purely on vLLM's modeling, attention,
@@ -102,6 +105,12 @@ from vllm.models.mistral.mistral_large5.nvidia.sp_residual import (
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
     MistralSparseMQAAttention,
 )
+from vllm.models.mistral.mistral_large5.nvidia import wide_hq as _hq
+
+# round 10: VLLM_ML5_WIDE_HQ_DSA=1 (with VLLM_ML5_WIDE_HQ) -> in DSA blocks with an indexer the wide
+# read + RMSNorm also writes qkv_proj's Humming MXFP8 input (as for the GDP blocks; the indexer keeps reading the
+# stored bf16 rows), so qkv_proj skips process_input (one pass less over the normed rows; same bits)
+_WIDE_HQ_DSA = __import__("os").environ.get("VLLM_ML5_WIDE_HQ_DSA", "0") == "1"
 from vllm.models.mistral.mistral_large5.nvidia.wide_residual import (
     WideRead,
     WideReadResult,
@@ -179,6 +188,22 @@ def quantize_weight_to_mxfp8(
     finfo = torch.finfo(MXFP8_VALUE_DTYPE)
     qweight = scaled.clamp(finfo.min, finfo.max).to(MXFP8_VALUE_DTYPE)
     return qweight, e8m0
+
+
+def online_mxfp8_block_scale(weight: torch.Tensor, block: int = 32) -> torch.Tensor:
+    """FP32 power-of-two MXFP8 block scales for a BF16 weight with no
+    `qscale_weight`: 2^ceil(log2(amax / 448)) per 1x32 block, the rule the
+    checkpoint's own scales follow."""
+    if weight.device.type == "cpu" and current_platform.is_cuda():
+        weight = weight.to(
+            torch.device("cuda", current_platform.current_device()), non_blocking=True
+        )
+    n, k = weight.shape
+    assert k % block == 0, f"K={k} is not a multiple of the MXFP8 block {block}"
+    amax = weight.float().view(n, k // block, block).abs().amax(-1)
+    fmax = torch.finfo(MXFP8_VALUE_DTYPE).max
+    exp = torch.ceil(torch.log2(amax.clamp(min=torch.finfo(torch.float32).tiny) / fmax))
+    return torch.exp2(exp.clamp(min=-126, max=127))
 
 
 def dequantize_fp8_weight_to_bf16(
@@ -431,6 +456,7 @@ class MistralLarge5DecoderLayer(nn.Module):
             mixer_read = WideRead(
                 self.attention_wide_residual,
                 self.input_layernorm,
+                self.self_attn.qkv_proj if _WIDE_HQ_DSA else None,
             )
 
         if isinstance(self.mlp, MistralLatentMoE):
@@ -463,6 +489,17 @@ class MistralLarge5DecoderLayer(nn.Module):
                 local = None
         reduce_update = self.fuse_wide_ar and not sp_residual
         overlap = self.routed_moe_overlap
+        # round 9 (VLLM_ML5_WIDE_DEFER): the ffn read does not store the mixer's stream write;
+        # the block's last write redoes it (same arithmetic) before its own and stores both at once.
+        defer = (
+            _hq.DEFER
+            and self.mlp is not None
+            and self.next_wide_reads is not None
+            and not sp_residual
+            and overlap is None
+            and not reduce_update
+        )
+        pending = None
 
         def reads_for(reads: tuple[WideRead, ...]) -> tuple[WideRead, ...]:
             if gather is None:
@@ -566,13 +603,19 @@ class MistralLarge5DecoderLayer(nn.Module):
                     ffn_w1,
                     store_normed=False,
                 )
-            residual_streams, (ffn_result,) = connection.write_and_read(
-                residual_streams,
-                update,
-                None,
-                (ffn_read,),
-                reduce_update=reduce_update,
-            )
+            if defer:
+                _, (ffn_result,) = _hq.wide_reads_hq(
+                    residual_streams, (ffn_read,), connection, update, None, store_streams=False
+                )
+                pending = (connection, update)
+            else:
+                residual_streams, (ffn_result,) = connection.write_and_read(
+                    residual_streams,
+                    update,
+                    None,
+                    (ffn_read,),
+                    reduce_update=reduce_update,
+                )
             if overlap is not None and reduce_update and overlap.runs_side_all_reduce:
                 torch.ops.vllm.mistral_large5_routed_moe_late_fork(
                     overlap_shortcut, residual_streams, layer_name, 2
@@ -676,6 +719,15 @@ class MistralLarge5DecoderLayer(nn.Module):
             if extra_update is not None:
                 update = update + extra_update
             return connection.write(residual_streams, update), None
+        if pending is not None:
+            return _hq.wide_reads_hq(
+                residual_streams,
+                reads_for(self.next_wide_reads()),
+                connection,
+                update,
+                extra_update,
+                pending=pending,
+            )
         return connection.write_and_read(
             residual_streams,
             update,
@@ -683,6 +735,12 @@ class MistralLarge5DecoderLayer(nn.Module):
             reads_for(self.next_wide_reads()),
             reduce_update=reduce_update,
         )
+
+
+_MTP_TAPS = __import__("os").environ.get("VLLM_ML5_MTP_TAPS", "0") == "1"
+# round 11: VLLM_ML5_MTP_TAPS_FUSED=1 -> one Triton kernel per tap (mtp_fast.unit_rms_into) writes the
+# unit-RMS row straight into the tap buffer instead of 6 torch ops (fp32 math; only the summation order differs)
+_MTP_TAPS_FUSED = __import__("os").environ.get("VLLM_ML5_MTP_TAPS_FUSED", "1") == "1"
 
 
 @support_torch_compile
@@ -769,6 +827,20 @@ class MistralLarge5Model(nn.Module):
 
         self.sp_residual = make_sp_residual(vllm_config, self)
 
+        # hidden-state taps for the 3-tap MTP overlay drafter:
+        # unit-RMSNorm (eps 1e-5) of the normed mixer input of blocks 3 and 21, written into a persistent buffer.
+        self.mtp_tap_blocks: tuple[int, ...] = ()
+        self.mtp_taps: torch.Tensor | None = None
+        if _MTP_TAPS:
+            self.mtp_tap_blocks = (3, 21)
+            self.mtp_taps = torch.zeros(
+                vllm_config.scheduler_config.max_num_batched_tokens,
+                2,
+                config.hidden_size,
+                dtype=vllm_config.model_config.dtype,
+                device=current_platform.device_type,
+            )
+
         self.make_empty_intermediate_tensors = (
             _make_empty_wide_residual_intermediate_tensors_factory(
                 config.hidden_size,
@@ -817,6 +889,16 @@ class MistralLarge5Model(nn.Module):
         block_input = None
         for idx in range(self.start_layer, self.end_layer):
             layer = self.layers[idx]
+            if self.mtp_taps is not None and idx in self.mtp_tap_blocks and block_input is not None:
+                tap = block_input[0][0]
+                if tap is not None and _MTP_TAPS_FUSED and tap.dim() == 2 and tap.stride(1) == 1:
+                    from vllm.models.mistral.mistral_large5.nvidia.mtp_fast import unit_rms_into
+
+                    unit_rms_into(tap, self.mtp_taps[:num_tokens, self.mtp_tap_blocks.index(idx)])
+                elif tap is not None:
+                    t = tap.float()
+                    t = t * torch.rsqrt(t.pow(2).mean(-1, keepdim=True) + 1e-5)
+                    self.mtp_taps[:num_tokens, self.mtp_tap_blocks.index(idx)].copy_(t.to(tap.dtype))
             residual_streams, block_input = layer(
                 positions, residual_streams, block_input
             )
@@ -886,7 +968,13 @@ def _linear_precision_sets_for_module(
             parent, dot, leaf = name.rpartition(".")
             shards = packed_modules_mapping.get(leaf, [leaf])
             expanded = [f"{parent}{dot}{shard}" for shard in shards]
-            if isinstance(module.quant_method, UnquantizedLinearMethod):
+            from vllm.model_executor.layers.quantization.online.fp8 import (
+                OnlineLinearBase,
+            )
+
+            if isinstance(
+                module.quant_method, (UnquantizedLinearMethod, OnlineLinearBase)
+            ):
                 bf16_linears.update(expanded)
             elif hasattr(module, "weight") and module.weight.dtype == MXFP8_VALUE_DTYPE:
                 mxfp8_linears.update(expanded)
@@ -1020,6 +1108,27 @@ def prepare_ml5_weights(
 
         yield mapped_name, tensor
 
+    if pending_bf16:
+        from vllm.models.mistral.mistral_large5.nvidia.fp8_scales import (
+            mxfp8_lm_head_enabled,
+            online_int4_enabled,
+            online_mxfp8_enabled,
+            online_nvfp4_enabled,
+        )
+
+        if (
+            online_mxfp8_enabled()
+            or mxfp8_lm_head_enabled()
+            or online_nvfp4_enabled()
+            or online_int4_enabled()
+        ):
+            for layer in sorted(pending_bf16):
+                bf16_w = pending_bf16.pop(layer)
+                qweight, qscale = quantize_weight_to_mxfp8(
+                    bf16_w, online_mxfp8_block_scale(bf16_w)
+                )
+                yield f"{layer}.weight", qweight
+                yield f"{layer}.weight_scale", qscale
     assert not pending_bf16, (
         f"MXFP8 target layers missing qscale_weight: {sorted(pending_bf16)[:8]}"
     )
@@ -1029,6 +1138,26 @@ def prepare_ml5_weights(
     assert not pending_bf16_fp8_weights, (
         f"Unpaired FP8 weights on BF16 layers: {sorted(pending_bf16_fp8_weights)[:8]}"
     )
+
+
+# round 12 (analysis only): VLLM_ML5_DUMP_HEAD_IN=<path> saves every 4th lm_head input row of
+# prefill-sized calls (>= 64 rows), one tensor per call (bf16 [r, hidden]), up to 8192 rows, to <path>; the file is
+# rewritten after each call, so startup dummy calls can be dropped offline.
+_DUMP_HEAD_IN = __import__("os").environ.get("VLLM_ML5_DUMP_HEAD_IN", "")
+_DUMP_ROWS: list = []
+
+
+def _dump_head_in(h: torch.Tensor) -> None:
+    if h.shape[0] < 64 or torch.cuda.is_current_stream_capturing():
+        return
+    n = sum(x.shape[0] for x in _DUMP_ROWS)
+    if n >= 8192:
+        return
+    import os
+
+    _DUMP_ROWS.append(h[::4][: 8192 - n].detach().to("cpu", copy=True))
+    os.makedirs(os.path.dirname(_DUMP_HEAD_IN) or ".", exist_ok=True)
+    torch.save({"calls": _DUMP_ROWS, "m": [int(h.shape[0])]}, _DUMP_HEAD_IN)
 
 
 class MistralLarge5ForCausalLM(
@@ -1064,6 +1193,8 @@ class MistralLarge5ForCausalLM(
             )
             if config.tie_word_embeddings:
                 self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
+            self._maybe_add_mxfp8_lm_head(config, prefix)
+            self._maybe_add_draft_vocab_head(config, prefix)
             self.logits_processor = LogitsProcessor(
                 config.vocab_size,
                 soft_cap=getattr(config, "softmax_tanh_gating", None),
@@ -1160,7 +1291,91 @@ class MistralLarge5ForCausalLM(
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        if _DUMP_HEAD_IN:
+            _dump_head_in(hidden_states)
         return self.logits_processor(self.lm_head, hidden_states)
+
+    def _maybe_add_draft_vocab_head(self, config: PreTrainedConfig, prefix: str) -> None:
+        """(VLLM_ML5_DRAFT_VOCAB=<json list of token ids>): INT4 copy of the lm_head rows of a
+        reduced draft vocabulary, used only by the MTP drafter (draft probability 0 outside it; the target always
+        verifies with the full-vocabulary head, so rejection sampling stays exact)."""
+        import json
+        import os
+
+        from vllm.model_executor.layers.linear import ReplicatedLinear
+
+        self.logits_int4_draft = None
+        self.draft_vocab_ids = None
+        path = os.environ.get("VLLM_ML5_DRAFT_VOCAB", "")
+        if not path:
+            return
+        if getattr(self, "logits_int4", None) is None:
+            logger.warning("VLLM_ML5_DRAFT_VOCAB ignored: needs the INT4 lm_head")
+            return
+        ids = sorted({int(x) for x in json.load(open(path))})
+        self._draft_vocab_ids_cpu = torch.tensor(ids, dtype=torch.long)
+        self.draft_vocab_ids = self._draft_vocab_ids_cpu.to(current_platform.device_type)
+        self.logits_int4_draft = ReplicatedLinear(
+            config.hidden_size,
+            len(ids),
+            bias=False,
+            quant_config=self.quant_config,
+            prefix=maybe_prefix(prefix, "logits_int4_draft"),
+        )
+        logger.info("draft vocabulary head: %d tokens from %s", len(ids), path)
+
+    def _maybe_add_mxfp8_lm_head(self, config: PreTrainedConfig, prefix: str) -> None:
+        """Quantized lm_head copy (`logits_nvfp4` or `logits_mxfp8`) used by
+        LogitsProcessor instead of the BF16 weight (see `_mxfp8_head`)."""
+        from vllm.distributed import get_tensor_model_parallel_world_size
+        from vllm.model_executor.layers.linear import ReplicatedLinear
+        from vllm.model_executor.layers.quantization.modelopt import (
+            ModelOptMxFp8Config,
+        )
+        from vllm.models.mistral.mistral_large5.nvidia.fp8_scales import (
+            int4_lm_head_enabled,
+            mxfp8_lm_head_enabled,
+            nvfp4_lm_head_enabled,
+        )
+        from vllm.models.mistral.mistral_large5.nvidia.mxfp4_routed_experts import (
+            MistralBf16Mxfp4Mxfp8RoutedExpertsConfig,
+        )
+
+        self.logits_mxfp8 = None
+        self.logits_nvfp4 = None
+        self.logits_int4 = None
+        use_int4 = int4_lm_head_enabled()
+        use_nvfp4 = (not use_int4) and nvfp4_lm_head_enabled()
+        use_mxfp8 = (not use_int4) and (not use_nvfp4) and mxfp8_lm_head_enabled()
+        if not (use_int4 or use_nvfp4 or use_mxfp8):
+            return
+        if not isinstance(self.quant_config, ModelOptMxFp8Config) or isinstance(
+            self.quant_config, MistralBf16Mxfp4Mxfp8RoutedExpertsConfig
+        ):
+            logger.warning("Quantized lm_head ignored: no MXFP8 quant config")
+            return
+        assert get_tensor_model_parallel_world_size() == 1, (
+            "Quantized lm_head supports TP=1 only"
+        )
+        head_name = (
+            "logits_int4"
+            if use_int4
+            else ("logits_nvfp4" if use_nvfp4 else "logits_mxfp8")
+        )
+        head_mod = ReplicatedLinear(
+            config.hidden_size,
+            config.vocab_size,
+            bias=False,
+            quant_config=self.quant_config,
+            prefix=maybe_prefix(prefix, head_name),
+        )
+        setattr(self, head_name, head_mod)
+        # Plain tuple attribute, not a registered submodule of lm_head.
+        self.lm_head._mxfp8_head = (head_mod,)
+        logger.info(
+            "lm_head logits via %s GEMM",
+            "INT4 W4A16" if use_int4 else ("NVFP4 W4A16" if use_nvfp4 else "MXFP8"),
+        )
 
     def _packed_weights_mapper(self) -> WeightsMapper:
         stacked: dict[str, tuple[str, int | str]] = {}
@@ -1194,19 +1409,66 @@ class MistralLarge5ForCausalLM(
         self, weights: Iterable[tuple[str, torch.Tensor]]
     ) -> Iterable[tuple[str, torch.Tensor]]:
         sublayer_blocks = blocks_of_sublayers(self.config.hybrid_layer_pattern)
+        head_name = (
+            "logits_int4"
+            if getattr(self, "logits_int4", None) is not None
+            else (
+                "logits_nvfp4"
+                if getattr(self, "logits_nvfp4", None) is not None
+                else ("logits_mxfp8" if getattr(self, "logits_mxfp8", None) is not None else None)
+            )
+        )
+        dup_name = f"__{head_name}__.weight" if head_name is not None else None
+
+        def map_name(raw_name: str) -> str | None:
+            if dup_name is not None and raw_name == dup_name:
+                return f"{head_name}.weight"
+            if raw_name == "__logits_int4_draft__.weight":
+                return "logits_int4_draft.weight"
+            return map_ml5_weight_name(raw_name, sublayer_blocks)
+
+        def with_mxfp8_head(
+            weights: Iterable[tuple[str, torch.Tensor]],
+        ) -> Iterable[tuple[str, torch.Tensor]]:
+            for name, tensor in weights:
+                yield name, tensor
+                if (
+                    dup_name is not None
+                    and map_ml5_weight_name(name, sublayer_blocks) == "lm_head.weight"
+                ):
+                    yield dup_name, tensor
+                    if getattr(self, "logits_int4_draft", None) is not None:
+                        rows = self._draft_vocab_ids_cpu.to(tensor.device)
+                        yield "__logits_int4_draft__.weight", tensor.index_select(0, rows).contiguous()
+
         return prepare_ml5_weights(
             self,
             self.packed_modules_mapping,
-            weights,
-            lambda raw_name: map_ml5_weight_name(raw_name, sublayer_blocks),
+            with_mxfp8_head(weights),
+            map_name,
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
-        return loader.load_weights(
+        loaded = loader.load_weights(
             self._prepare_weights(weights),
             mapper=self._packed_weights_mapper(),
         )
+        if getattr(self.lm_head, "_mxfp8_head", None) is not None and isinstance(
+            self.lm_head, ParallelLMHead
+        ):
+            # Drop redundant 1.61 GiB BF16 lm_head weight once quantized head is active.
+            self.lm_head.weight = nn.Parameter(
+                torch.empty(
+                    0,
+                    dtype=self.lm_head.weight.dtype,
+                    device=self.lm_head.weight.device,
+                ),
+                requires_grad=False,
+            )
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        return loaded
 
 
 @MULTIMODAL_REGISTRY.register_processor(

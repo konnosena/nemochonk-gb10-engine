@@ -1,0 +1,63 @@
+NemoChonk GB10 Engine
+Copyright 2026 NemoChonk GB10 contributors
+
+This repository is a modified version of the NemoChonk vLLM fork,
+https://github.com/mistral/Mistral5-NemoChonk-Preview (commit 16916ca8d880553d3fa46e40715654c1b6d2f2c3),
+which is based on vLLM (https://github.com/vllm-project/vllm). Both are licensed under the Apache License,
+Version 2.0 (see LICENSE). The changes made here are in the commit on top of 16916ca; files that were
+modified carry the line "Modified in 2026 by NemoChonk GB10 contributors", and files that were added carry
+"Copyright 2026 NemoChonk GB10 contributors". The added files are also licensed under the Apache License,
+Version 2.0, unless their header says otherwise.
+
+------------------------------------------------------------------------------------------------------
+Mistral5-NemoChonk-Nano-DGX-Spark patches (Apache License, Version 2.0)
+------------------------------------------------------------------------------------------------------
+This work includes the patches of https://github.com/tonyd2wild/Mistral5-NemoChonk-Nano-DGX-Spark
+(Copyright 2026 Tech2wild, Apache License, Version 2.0). The files they changed carry the line
+"Includes modifications Copyright 2026 Tech2wild". The NOTICE file of that repository reads:
+
+    Mistral5-NemoChonk-Nano-DGX-Spark
+    Copyright 2026 Tech2wild
+
+    This repository contains patches, scripts, test harnesses and measurement logs for serving
+    Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) on one NVIDIA DGX Spark (GB10, sm_121).
+    It is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+    The files in patches/ are modifications to Mistral's vLLM fork,
+    https://github.com/mistral/Mistral5-NemoChonk-Preview (commit 16916ca8d880553d3fa46e40715654c1b6d2f2c3),
+    which, like upstream vLLM (https://github.com/vllm-project/vllm), is licensed under the Apache
+    License, Version 2.0. The patches contain short excerpts of that code as diff context. No other
+    vLLM source files are included here; the install script clones the fork from its own repository.
+    The changes these patches make are listed in patches/README.md.
+
+    This repository contains no model weights. Mistral 5 Nano is released by Mistral under the
+    Mistral 5 Ecosystem Open-Weight License, which governs any use of the weights; see MODEL_LICENSE.md.
+
+    Unofficial community work. Not affiliated with or endorsed by Mistral AI, NVIDIA or the vLLM project.
+
+------------------------------------------------------------------------------------------------------
+Third-party code
+------------------------------------------------------------------------------------------------------
+flash-linear-attention
+  MIT License, Copyright (c) 2023-2025, Songlin Yang, Yu Zhang.
+  Vendored by vLLM in vllm/third_party/flash_linear_attention (ops/solve_tril.py is modified here).
+  vllm/models/mistral/mistral_large5/nvidia/gdp_wy_prefill.py adapts parts of it; gdp_dec_fused.py,
+  gdp_fast_expand.py, gated_hq.py and wide_hq.py in the same directory follow its arithmetic.
+  License text: LICENSES/MIT-flash-linear-attention.txt
+
+DeepGEMM
+  MIT License, Copyright (c) 2025 DeepSeek.
+  csrc_gb10/fidx/fidx_kernels.cu reproduces the computation order of its sm120_fp8_mqa_logits kernel.
+  License text: LICENSES/MIT-DeepGEMM.txt
+
+Other third-party code that vLLM carries (for example under vllm/third_party/ and csrc/) is unchanged and
+keeps its own license files and headers.
+
+------------------------------------------------------------------------------------------------------
+Model weights
+------------------------------------------------------------------------------------------------------
+No model weights are included in this repository. NemoChonk-Nano-95B-A7B-Preview and the drafter weights
+used with this engine are released under the Mistral 5 Ecosystem Open-Weight License, which governs any use
+of the weights and of their derivatives.
+
+Unofficial community work. Not affiliated with or endorsed by Mistral AI, NVIDIA or the vLLM project.

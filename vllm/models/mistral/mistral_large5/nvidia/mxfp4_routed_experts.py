@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified in 2026 by NemoChonk GB10 contributors for NVIDIA GB10 serving; see NOTICE.
+# Includes modifications Copyright 2026 Tech2wild, licensed under the Apache License,
+# Version 2.0; see NOTICE.
 """Load ML5 routed experts from BF16 or packed MXFP4; serve them as MXFP4 x MXFP8."""
 
 from typing import Any, cast
@@ -54,6 +57,14 @@ ML5_BF16_MXFP4_MXFP8_ROUTED_EXPERTS_QUANTIZATION = (
     "mistral_bf16_mxfp4_mxfp8_routed_experts"
 )
 PACKED_MXFP4_ROUTED_EXPERTS = "packed_mxfp4_routed_experts"
+
+
+def moe_a8_enabled() -> bool:
+    """dev: VLLM_ML5_MOE_A8=1 serves the SM12x packed MXFP4 routed experts with
+    dynamic MXFP8 activations (W4A8) instead of BF16 (W4A16). Default off."""
+    import os
+
+    return os.environ.get("VLLM_ML5_MOE_A8", "0").lower() in ("1", "true")
 
 
 def _empty_mma_scales(scales: torch.Tensor, rows: int, blocks: int) -> torch.Tensor:
@@ -495,12 +506,93 @@ class MistralModelOptMxfp4Mxfp8RoutedExpertsConfig(ModelOptMxFp8Config):
             return cls.get_name()
         return None
 
+    @staticmethod
+    def _is_nvfp4_trunk_target(prefix: str, layer: torch.nn.Module | None = None) -> bool:
+        from vllm.models.mistral.mistral_large5.nvidia.fp8_scales import (
+            int4_lm_head_enabled,
+            nvfp4_keep_attn,
+            nvfp4_keep_latent,
+            nvfp4_lm_head_enabled,
+        )
+
+        if (
+            "vision" in prefix
+            or "mm_" in prefix
+            or "patch_merger" in prefix
+            or "multi_modal" in prefix
+            or "projector" in prefix
+        ):
+            return False
+        if prefix.endswith(".gate") or ".mlp.gate" in prefix:
+            return False
+        if (
+            "w_decay_beta" in prefix
+            or "conv1d" in prefix
+            or ".indexer." in prefix
+        ):
+            return False
+        if prefix.endswith("lm_head") or "logits_mxfp8" in prefix:
+            return False
+        if "logits_nvfp4" in prefix:
+            return nvfp4_lm_head_enabled()
+        if "logits_int4" in prefix:
+            return int4_lm_head_enabled()
+        if nvfp4_keep_attn() and (".qkv_proj" in prefix or (".o_proj" in prefix and getattr(layer, "input_size", 0) == 4096)):
+            return False
+        if nvfp4_keep_latent() and (
+            "routed_expert_down_proj" in prefix or "routed_expert_up_proj" in prefix
+        ):
+            return False
+        return True
+
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> QuantizeMethodBase | None:
+        from vllm.models.mistral.mistral_large5.nvidia.fp8_scales import (
+            int4_group_size,
+            online_int4_enabled,
+            online_nvfp4_enabled,
+        )
+
+        if online_int4_enabled() and isinstance(layer, LinearBase):
+            if self._is_nvfp4_trunk_target(prefix, layer):
+                from vllm.model_executor.layers.quantization.online.int4 import (
+                    Int4PerGroup16AsymLMHeadMethod,
+                    Int4PerGroup32AsymLMHeadMethod,
+                )
+                from vllm.models.mistral.mistral_large5.nvidia import trunk_mx8
+
+                if trunk_mx8.ENABLED and trunk_mx8.target_of(prefix, layer) is not None:
+                    # dev: INT4 W4A16 for decode + MXFP8 W8A8 twin for prefill
+                    return trunk_mx8.make_method(int4_group_size(), prefix, layer)
+                from vllm.model_executor.layers.quantization.online.int4 import INT4_ASYM_BY_GROUP
+                from vllm.models.mistral.mistral_large5.nvidia.fp8_scales import int4_head_group_size
+
+                # round 12: heads (lm_head / draft head) may take their own group size (VLLM_ML5_INT4_HEAD_GROUP_SIZE)
+                gs = int4_head_group_size() if "logits_int4" in prefix else int4_group_size()
+                return INT4_ASYM_BY_GROUP.get(gs, Int4PerGroup32AsymLMHeadMethod)()
+        if online_nvfp4_enabled() and isinstance(layer, LinearBase):
+            if self._is_nvfp4_trunk_target(prefix, layer):
+                from vllm.model_executor.layers.quantization.online.nvfp4 import (
+                    Nvfp4WeightOnlyOnlineLinearMethod,
+                )
+
+                return Nvfp4WeightOnlyOnlineLinearMethod()
         if isinstance(layer, RoutedExperts) and not self.is_layer_excluded(prefix):
-            if current_platform.is_device_capability(90):
+            if current_platform.is_device_capability(
+                90
+            ) or current_platform.is_device_capability_family(120):
+                # SM12x (GB10): no tcgen05 for the CuTe-DSL W4A8 path; take the
+                # Hopper route (oracle-selected MXFP4 MoE, Humming by default).
                 if self.packed_routed_experts:
+                    if moe_a8_enabled():
+                        # dev (VLLM_ML5_MOE_A8=1): run the checkpoint's own MXFP8
+                        # activations. Humming then converts w13 for e4m3 x e2m1 MXMMA
+                        # (mma.sync kind::mxf8f6f4, tuned for sm_121 indexed MoE); without this
+                        # key the SM12x route serves BF16 activations (W4A16).
+                        return Mxfp4MoEMethod(
+                            moe=layer.moe_config, activation_key=kMxfp8Dynamic
+                        )
                     return Mxfp4MoEMethod(moe=layer.moe_config)
                 return MistralHopperOnlineMxfp4MoEMethod(moe=layer.moe_config)
             return MistralMxfp4Mxfp8BF16MoEMethod(

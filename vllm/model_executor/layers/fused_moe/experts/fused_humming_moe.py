@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified in 2026 by NemoChonk GB10 contributors for NVIDIA GB10 serving; see NOTICE.
+# Includes modifications Copyright 2026 Tech2wild, licensed under the Apache License,
+# Version 2.0; see NOTICE.
 """Fused MoE utilities for Humming."""
 
 import json
+import os
 import math
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
@@ -196,6 +200,12 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             stage_moe_weights_for_humming,
         )
 
+        from vllm.models.mistral.mistral_large5.nvidia import sparse_w2 as _sw2
+
+        sw2_tensors = None
+        if _sw2.ENABLED and w2_weight.dtype == torch.uint8 and w2_weight.dim() == 3:
+            # k-major copy of the checkpoint MXFP4 bytes (exact); Humming W2 is freed below
+            sw2_tensors = _sw2.to_kmajor(w2_weight, w2_weight_scale)
         stage_moe_weights_for_humming(
             layer, w13_weight, w2_weight, w13_weight_scale, w2_weight_scale
         )
@@ -205,6 +215,8 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             input_schema=humming_moe_input_schema(activation_key),
             allow_input_schema_fallback=False,
         )
+        if sw2_tensors is not None:
+            _sw2.install(layer, *sw2_tensors)
         return (
             layer.w13_weight,
             layer.w2_weight,
@@ -303,6 +315,27 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             use_batch_invariant=envs.VLLM_BATCH_INVARIANT,
             gemm_type=self.humming_gemm_type(),
         )
+        # round 12: VLLM_ML5_MOE_W1_BM16=n (0 = off) -> W1 calls with more than n routed slots take
+        # 16-row align blocks where the heuristic picks 8: at 32 decode rows (320 slots, ~105 experts) 6 experts per
+        # layer hold more than 8 slots and their W1 weights were streamed twice (MoE prune stats extra_block_reads).
+        # Default 128: W1 at c32 815 -> 769 us per layer, at c16 552 -> 534 (prof r12hp vs r12dp / r12d0); the sw2 call
+        # re-aligns with 8-row blocks (+4 us per layer).
+        bm16 = int(os.environ.get("VLLM_ML5_MOE_W1_BM16", "128") or 0)
+        if bm16 > 0:
+            table = []
+            for lo, hi, cfg in self.w13_tuning_config:
+                if hi <= bm16 or cfg.get("block_shape", [0])[0] != 8:
+                    table.append([lo, hi, cfg])
+                    continue
+                if lo < bm16:
+                    table.append([lo, bm16, cfg])
+                    lo = bm16
+                c = dict(cfg)
+                c["block_shape"] = [16, *cfg["block_shape"][1:]]
+                c["warp_shape"] = [16, *cfg["warp_shape"][1:]]
+                table.append([lo, hi, c])
+            self.w13_tuning_config = table
+            logger.info_once("VLLM_ML5_MOE_W1_BM16=%d: w13 tuning table %s", bm16, json.dumps(table))
         self.compute_config_str = json.dumps(self.compute_config)
         self.w13_tuning_config_str = json.dumps(self.w13_tuning_config)
         self.w2_tuning_config_str = json.dumps(self.w2_tuning_config)
@@ -356,6 +389,15 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         self._a_torch_dtype = torch_dtype_map[w13_config.a_dtype]
         self._c_torch_dtype = torch_dtype_map[w13_config.c_dtype]
         self._down_a_torch_dtype = torch_dtype_map[w2_config.a_dtype]
+        from vllm.models.mistral.mistral_large5.nvidia import sparse_w2 as _sw2
+
+        if _sw2.ENABLED and self._down_a_torch_dtype != torch.bfloat16:
+            # dev: with MXFP8 routed activations (VLLM_ML5_MOE_A8) the Humming W2 config
+            # asks for an e4m3 down input, but SPARSE_W2 replaces Humming W2: its decode kernel reads
+            # BF16 h and the SW2_A8 prefill path carves e4m3 h + E8M0 scales out of the same bytes.
+            # Keep the BF16-sized buffer (same workspace as without A8).
+            self._down_a_torch_dtype = torch.bfloat16
+            self._down_input_width = intermediate_dim
 
     def process_input(
         self,
@@ -423,6 +465,14 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         input_scale = group_scales if mode.has_group_scale else token_scales
         input_scale_2 = token_scales if mode.has_secondary_scale else None
         return inputs, input_scale, input_scale_2
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        super().process_weights_after_loading(layer)
+        sw2 = getattr(layer, "sw2_weight", None)
+        self._sw2 = (sw2, layer.sw2_scale) if sw2 is not None else None
+        self._fpf_w1 = getattr(layer, "w13_weight", None)  # SW2_FUSED_WS eligibility before the first apply
+        self._sw2_cuda_ok = getattr(layer, "_sw2_cuda_ok", False)
+        self._cap_name = getattr(layer, "layer_name", None) or getattr(layer, "prefix", None)
 
     def humming_forward(
         self,
@@ -681,6 +731,15 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         output_shape: tuple[int, ...]
         down_output_shape: tuple[int, ...]
         is_batched = self.is_batched()
+        if self._fused_ws_small(M, activation):
+            # round 4 (SW2_FUSED_WS): the fused prefill kernel needs only its W2 output
+            # [M * topk, K] (carried in "gate_up_output", workspace2) and the final output: no [M * topk, 4096]
+            # BF16 buffers (1.3 GB at 8192 tokens; the shared workspace keeps its peak size)
+            c_dtype = self._c_torch_dtype
+            return {
+                "gate_up_output": {"shape": (M * topk, K), "dtype": c_dtype},
+                "output": {"shape": (M, K), "dtype": c_dtype},
+            }, ["gate_up_output", "output"]
         if is_batched:
             max_num_tokens = self.max_num_tokens
             num_dispatchers = self.num_dispatchers
@@ -933,12 +992,13 @@ class HummingIndexedExperts(HummingExpertsBase):
         moe_kwargs1.update(moe_common_kwargs)
         moe_kwargs2.update(moe_common_kwargs)
 
+        self._last_block_m = moe_block_size
         w2_block_size = 64
         for lower, upper, config in self.w2_tuning_config:
             if lower < valid_shape_m <= upper:
                 w2_block_size = config["block_shape"][0]
                 break
-        if w2_block_size != moe_block_size:
+        if w2_block_size != moe_block_size and getattr(self, "_sw2", None) is None:
             sorted_ids2, expert_ids2, num_tokens_padded2 = moe_align_block_size(
                 topk_ids=topk_ids,
                 block_size=w2_block_size,
@@ -998,6 +1058,19 @@ class HummingIndexedExperts(HummingExpertsBase):
             expert_tokens_meta=expert_tokens_meta,
         )
 
+        ws_small = "quanted_gate_up_input" not in buffers and "gate_up_output" in buffers
+        if (
+            getattr(self, "_sw2", None) is not None
+            and a1q_scale is None
+            and self._fused_pf_try(
+                hidden_states, w1, activation, buffers, scatter_idx, topk_ids, topk_weights,
+                expert_map, expert_tokens_meta, output,
+            )
+        ):
+            return
+        if ws_small:
+            raise RuntimeError("SW2_FUSED_WS: workspaces sized for the fused prefill path, which declined the step")
+
         inputs, input_scale, input_scale_2 = self.process_input(
             "w13",
             inputs=hidden_states,
@@ -1015,13 +1088,64 @@ class HummingIndexedExperts(HummingExpertsBase):
             **moe_kwargs1,
         )
 
-        inputs, input_scale, input_scale_2 = self.process_input(
-            "w2",
-            inputs=buffers["gate_up_output"],
-            quanted_input=buffers["quanted_down_input"],
-            activation=activation,
-            scatter_idx=scatter_idx,
-        )
+        import os
+
+        if _MOE_CAP_DIR:
+            _moe_capture(self, hidden_states, topk_ids, topk_weights, buffers["gate_up_output"], w1)
+        if getattr(self, "_sw2", None) is not None:
+            # SPARSE_W2 owns the activation + W2 step (BF16 ReLU^2 -> sparse / dense BF16 W2, or
+            # with SW2_A8 for M > SW2_MAX_TOKENS: fused ReLU^2 + MXFP8 quant -> W4A8 dense W2),
+            # whatever input format the (freed) Humming W2 config was converted for.
+            self._apply_sw2_step(
+                activation, buffers, scatter_idx, topk_ids, topk_weights, expert_map,
+                expert_tokens_meta, moe_kwargs1, output,
+            )
+            return
+
+        w2_cfg = self.humming_configs["w2"]
+        if (
+            activation == MoEActivation.CLAMPED_RELU2_NO_MUL
+            and not w2_cfg.input_quant_mode.should_quantize
+            and scatter_idx is None
+            and getattr(self.quant_config, "w2_hadamard_block_size", None) in (None, 1)
+            and self.activation_config is not None
+            and self.activation_config.activation_clamped_relu2_limit is not None
+            and buffers["gate_up_output"].dtype == torch.bfloat16
+            and buffers["quanted_down_input"].dtype == torch.bfloat16
+            and os.environ.get("VLLM_ML5_FAST_MOE_ACT", "1").lower() in ("1", "true")
+        ):
+            from vllm.models.mistral.mistral_large5.nvidia.mlp import (
+                _clamped_relu2_bf16_exact_into,
+            )
+
+            inputs = buffers["quanted_down_input"]
+            _clamped_relu2_bf16_exact_into(
+                buffers["gate_up_output"],
+                inputs,
+                float(self.activation_config.activation_clamped_relu2_limit),
+            )
+            input_scale = None
+            input_scale_2 = None
+        else:
+            inputs, input_scale, input_scale_2 = self.process_input(
+                "w2",
+                inputs=buffers["gate_up_output"],
+                quanted_input=buffers["quanted_down_input"],
+                activation=activation,
+                scatter_idx=scatter_idx,
+            )
+
+        from vllm.models.mistral.mistral_large5.nvidia import sw2_probe as _sw2p
+
+        if _sw2p.PROBE and input_scale is None:
+            _sw2p.probe_routed(inputs, topk_ids, self.num_experts)
+
+        if getattr(self, "_sw2", None) is not None:
+            self._apply_sparse_w2(
+                inputs, input_scale, scatter_idx, topk_ids, topk_weights, expert_map,
+                expert_tokens_meta, moe_kwargs1, buffers, output,
+            )
+            return
 
         self.humming_forward(
             "w2",
@@ -1061,6 +1185,359 @@ class HummingIndexedExperts(HummingExpertsBase):
             outputs=output,
             num_valid_tokens=valid_tokens,
         )
+
+
+    def _fused_ws_small(self, M: int, activation) -> bool:
+        """SW2_FUSED_WS=1: True when this step will take the fused prefill path, so the workspaces are sized
+        for it alone (apply() raises if the path then declines the step)."""
+        from vllm.models.mistral.mistral_large5.nvidia import sparse_w2 as _sw2
+
+        if not (_sw2.FUSED_PF and _sw2.FUSED_WS) or M <= _sw2.MAX_TOKENS or self.is_batched():
+            return False
+        if getattr(self, "_sw2", None) is None or getattr(self, "_fpf_w1", None) is None:
+            return False
+        limit = (
+            self.activation_config.activation_clamped_relu2_limit
+            if self.activation_config is not None
+            else None
+        )
+        return (
+            activation == MoEActivation.CLAMPED_RELU2_NO_MUL
+            and limit is not None
+            and not self._uses_post_gemm2_hook(M)
+            and self._fused_pf_ok(self._fpf_w1)
+        )
+
+    def _fused_pf_ok(self, w1) -> bool:
+        """SW2_FUSED_PF preconditions that do not change between calls (checked once)."""
+        ok = getattr(self, "_fpf_ok", None)
+        if ok is not None:
+            return ok
+        cfg = repr(self.humming_configs.get("w13"))
+        qc = self.quant_config
+        s1 = getattr(qc, "w1_scale", None)
+        reasons = []
+        for tok in ("shape_n=4096", "shape_k=768", "pad_shape_n=0", "pad_shape_k=0", "b_dtype=float4e2m1",
+                    "a_dtype=bfloat16", "bs_dtype=float8e8m0", "weight_scale_group_size=32,",
+                    "weight_scale_group_size_n=0", "use_fused_e8m0_scale=False", "has_zero_point=False",
+                    "has_bias=False", "use_packed_k_layout=False", "WeightScale2Type.NONE"):
+            if tok not in cfg:
+                reasons.append(tok)
+        if not isinstance(w1, torch.Tensor) or w1.dtype != torch.int32 or tuple(w1.shape[1:]) != (48, 8192) \
+                or not w1.is_contiguous():
+            reasons.append(f"w1 {getattr(w1, 'dtype', None)} {tuple(getattr(w1, 'shape', ()))}")
+        if s1 is None or s1.dtype != torch.float8_e8m0fnu or tuple(s1.shape) != (w1.shape[0], 24, 4096) \
+                or not s1.is_contiguous():
+            reasons.append(f"w1_scale {getattr(s1, 'dtype', None)} {tuple(getattr(s1, 'shape', ()))}")
+        for k in ("w1_zp", "w1_bias", "g1_alphas"):
+            if getattr(qc, k, None) is not None:
+                reasons.append(k)
+        hbs1 = getattr(qc, "w1_hadamard_block_size", None)
+        if hbs1 is not None and hbs1 > 1:  # same test as process_input
+            reasons.append(f"w1 hadamard {hbs1}")
+        self._fpf_ok = not reasons
+        if reasons:
+            logger.warning("SW2_FUSED_PF disabled for this layer: %s", "; ".join(reasons))
+        return self._fpf_ok
+
+    def _fused_pf_try(
+        self, x, w1, activation, buffers, scatter_idx, topk_ids, topk_weights, expert_map,
+        expert_tokens_meta, output,
+    ) -> bool:
+        """SW2_FUSED_PF (M > SW2_MAX_TOKENS): W13 -> clamped ReLU^2 -> W2 in one CUDA kernel with MXFP8
+        activations, then the top-k sum. Returns False (nothing done) when the step is not eligible."""
+        from vllm.models.mistral.mistral_large5.nvidia import sparse_w2 as _sw2
+
+        M = topk_ids.size(0)
+        if not _sw2.FUSED_PF or M <= _sw2.MAX_TOKENS:
+            return False
+        limit = (
+            self.activation_config.activation_clamped_relu2_limit
+            if self.activation_config is not None
+            else None
+        )
+        if (
+            activation != MoEActivation.CLAMPED_RELU2_NO_MUL
+            or limit is None
+            or scatter_idx is not None
+            or expert_map is not None
+            or (expert_tokens_meta is not None and expert_tokens_meta.psum_recv_per_rank is not None)
+            or self._uses_post_gemm2_hook(M)
+            or topk_ids.dtype != torch.int32
+            or topk_weights.dtype != torch.float32
+            or x.dtype != torch.bfloat16
+            or x.size(-1) != 768
+            or x.stride(-1) != 1
+            or not self._fused_pf_ok(w1)
+        ):
+            return False
+        W, Sc = self._sw2
+        bm = _sw2.fused_bm()
+        sid, eid, ntp = moe_align_block_size(
+            topk_ids, bm, self.global_num_experts, None, ignore_invalid_experts=True,
+        )
+        # W2 result into the (unused on this path) gate_up_output region of workspace2
+        gu = buffers["gate_up_output"].view(-1)
+        n_down = M * topk_ids.size(1) * output.size(-1)
+        assert gu.dtype == torch.bfloat16 and n_down <= gu.numel()
+        down = gu[:n_down].view(-1, output.size(-1))
+        _sw2.fused_moe_prefill(
+            x, topk_ids.size(1), w1, self.quant_config.w1_scale.view(torch.uint8), W, Sc, down,
+            sid, eid, ntp, float(limit),
+        )
+        moe_fused_mul_sum(
+            inputs=down.view(*topk_ids.shape, -1),
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            expert_map=None,
+            outputs=output,
+        )
+        return True
+
+    def _apply_sw2_step(
+        self, activation, buffers, scatter_idx, topk_ids, topk_weights, expert_map,
+        expert_tokens_meta, moe_kwargs1, output,
+    ) -> None:
+        from vllm.models.mistral.mistral_large5.nvidia import sparse_w2 as _sw2
+        from vllm.models.mistral.mistral_large5.nvidia import sw2_probe as _sw2p
+        from vllm.models.mistral.mistral_large5.nvidia.mlp import (
+            _clamped_relu2_bf16_exact_into,
+        )
+
+        gu = buffers["gate_up_output"]
+        hbuf = buffers["quanted_down_input"]
+        limit = (
+            self.activation_config.activation_clamped_relu2_limit
+            if self.activation_config is not None
+            else None
+        )
+        import os
+
+        reasons = []
+        if activation != MoEActivation.CLAMPED_RELU2_NO_MUL:
+            reasons.append(f"activation={activation}")
+        if limit is None:
+            reasons.append(f"limit=None (activation_config={self.activation_config})")
+        if scatter_idx is not None:
+            reasons.append("scatter")
+        hbs = getattr(self.quant_config, "w2_hadamard_block_size", None)
+        if hbs is not None and hbs > 1:
+            reasons.append(f"hadamard {hbs}")
+        if gu.dtype != torch.bfloat16 or hbuf.dtype != torch.bfloat16 or hbuf.shape != gu.shape:
+            reasons.append(f"buffers gu={gu.dtype}{tuple(gu.shape)} h={hbuf.dtype}{tuple(hbuf.shape)}")
+        if os.environ.get("VLLM_ML5_FAST_MOE_ACT", "1").lower() not in ("1", "true"):
+            reasons.append("VLLM_ML5_FAST_MOE_ACT=0")
+        M = topk_ids.size(0)
+        w2_quantized = self.humming_configs["w2"].input_quant_mode.should_quantize
+        own_prefill = (_sw2.FUSE_RELU2 or _sw2.A8 or _sw2.QMODE) and M > _sw2.MAX_TOKENS
+        if reasons or (not w2_quantized and not own_prefill):
+            # = the production SPARSE_W2 dispatch: Humming's own activation (+quant) into
+            # quanted_down_input, then the sparse / dense BF16 W2 (which rejects a quantized input).
+            # With MOE_A8 (W2 config asks for e4m3 input) only the paths below are valid.
+            if reasons and not getattr(self, "_sw2_fallback_logged", False):
+                self._sw2_fallback_logged = True
+                logger.warning("SPARSE_W2: generic activation path (%s)", "; ".join(reasons))
+            inputs, input_scale, _ = self.process_input(
+                "w2", inputs=gu, quanted_input=hbuf, activation=activation,
+                scatter_idx=scatter_idx,
+            )
+            if _sw2p.PROBE and input_scale is None:
+                _sw2p.probe_routed(inputs, topk_ids, self.num_experts)
+            self._apply_sparse_w2(
+                inputs, input_scale, scatter_idx, topk_ids, topk_weights, expert_map,
+                expert_tokens_meta, moe_kwargs1, buffers, output,
+            )
+            return
+        if _sw2.QMODE and M > _sw2.MAX_TOKENS and not _sw2p.PROBE:
+            self._apply_sparse_w2(
+                gu, None, None, topk_ids, topk_weights, expert_map,
+                expert_tokens_meta, moe_kwargs1, buffers, output, relu2_clamp=float(limit),
+                qmode=_sw2.QMODE,
+            )
+            return
+        if _sw2.A8 and M > _sw2.MAX_TOKENS:
+            S, K = gu.shape
+            raw = hbuf.view(-1).view(torch.uint8)
+            hq = raw[: S * K].view(S, K)
+            hs = raw[S * K : S * K + S * (K // 32)].view(S, K // 32)
+            _sw2.relu2_mxfp8(gu, hq, hs, float(limit))
+            self._apply_sparse_w2_a8(
+                hq, hs, topk_ids, topk_weights, expert_map, expert_tokens_meta,
+                moe_kwargs1, buffers, output,
+            )
+            return
+        if _sw2.FUSE_RELU2 and M > _sw2.MAX_TOKENS and not _sw2p.PROBE:
+            self._apply_sparse_w2(
+                gu, None, None, topk_ids, topk_weights, expert_map,
+                expert_tokens_meta, moe_kwargs1, buffers, output, relu2_clamp=float(limit),
+            )
+            return
+        _clamped_relu2_bf16_exact_into(gu, hbuf, float(limit))
+        if _sw2p.PROBE:
+            _sw2p.probe_routed(hbuf, topk_ids, self.num_experts)
+        self._apply_sparse_w2(
+            hbuf, None, None, topk_ids, topk_weights, expert_map,
+            expert_tokens_meta, moe_kwargs1, buffers, output,
+        )
+
+    def _apply_sparse_w2_a8(
+        self, hq, hs, topk_ids, topk_weights, expert_map, expert_tokens_meta,
+        moe_kwargs1, buffers, output,
+    ) -> None:
+        """SW2_A8 prefill: W4A8 dense W2 on the k-major MXFP4 layout + top-k weighted sum."""
+        from vllm.models.mistral.mistral_large5.nvidia import sparse_w2 as _sw2
+
+        if (
+            expert_map is not None
+            or (expert_tokens_meta is not None
+                and expert_tokens_meta.psum_recv_per_rank is not None)
+            or self._uses_post_gemm2_hook(topk_ids.size(0))
+            or topk_ids.dtype != torch.int32
+            or topk_weights.dtype != torch.float32
+        ):
+            raise NotImplementedError("SW2_A8: unsupported MoE configuration")
+        W, Sc = self._sw2
+        M = topk_ids.size(0)
+        cfg = _sw2.dense_a8_cfg(M)
+        if not _sw2.A8_SEEN:
+            _sw2.A8_SEEN = True
+            logger.info("SW2_A8: first W4A8 dense W2 call (M=%d, cfg %s)", M, cfg)
+        if getattr(self, "_last_block_m", None) == cfg["BM"]:
+            sid = moe_kwargs1["sorted_ids"]
+            eid = moe_kwargs1["expert_ids"]
+            ntp = moe_kwargs1["num_tokens_padded"]
+        else:
+            sid, eid, ntp = moe_align_block_size(
+                topk_ids, cfg["BM"], self.global_num_experts, None,
+                ignore_invalid_experts=True,
+            )
+        down = buffers["down_output"].view(-1, output.size(-1))
+        _sw2.dense_w2_a8(hq, hs, W, Sc, down, sid, eid, ntp, cfg)
+        moe_fused_mul_sum(
+            inputs=buffers["down_output"].view(*topk_ids.shape, -1),
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            expert_map=None,
+            outputs=output,
+        )
+
+    def _apply_sparse_w2(
+        self, h, input_scale, scatter_idx, topk_ids, topk_weights, expert_map,
+        expert_tokens_meta, moe_kwargs1, buffers, output, relu2_clamp=None, qmode=0,
+    ) -> None:
+        """SPARSE_W2: routed W2 + top-k sum on the k-major MXFP4 layout (Humming W2 freed)."""
+        from vllm.models.mistral.mistral_large5.nvidia import sparse_w2 as _sw2
+
+        if (
+            input_scale is not None
+            or scatter_idx is not None
+            or h.dtype != torch.bfloat16
+            or expert_map is not None
+            or (expert_tokens_meta is not None
+                and expert_tokens_meta.psum_recv_per_rank is not None)
+            or self._uses_post_gemm2_hook(topk_ids.size(0))
+            or topk_ids.dtype != torch.int32
+            or topk_weights.dtype != torch.float32
+        ):
+            raise NotImplementedError("SPARSE_W2: unsupported MoE configuration")
+        W, Sc = self._sw2
+        M = topk_ids.size(0)
+        bm = getattr(self, "_last_block_m", None)
+        if M <= _sw2.MAX_TOKENS:
+            if bm == _sw2.ALIGN_BS:
+                sid = moe_kwargs1["sorted_ids"]
+                eid = moe_kwargs1["expert_ids"]
+                ntp = moe_kwargs1["num_tokens_padded"]
+            else:
+                sid, eid, ntp = moe_align_block_size(
+                    topk_ids, _sw2.ALIGN_BS, self.global_num_experts, None,
+                    ignore_invalid_experts=True,
+                )
+            _sw2.sparse_w2_sum(h, W, Sc, topk_weights, topk_ids, output, sid, eid, ntp)
+            return
+        use_cuda = (relu2_clamp is not None and not qmode and _sw2.CUDA_PF
+                    and getattr(self, "_sw2_cuda_ok", False))
+        if use_cuda:
+            cfg = {"BM": _sw2.cuda_pf_bm(M)}
+        else:
+            cfg = _sw2.dense_q_cfg(M, qmode) if qmode else _sw2.dense_cfg(M)
+        if bm == cfg["BM"]:
+            sid = moe_kwargs1["sorted_ids"]
+            eid = moe_kwargs1["expert_ids"]
+            ntp = moe_kwargs1["num_tokens_padded"]
+        else:
+            sid, eid, ntp = moe_align_block_size(
+                topk_ids, cfg["BM"], self.global_num_experts, None,
+                ignore_invalid_experts=True,
+            )
+        if relu2_clamp is None:
+            down = buffers["down_output"].view(-1, output.size(-1))
+        else:
+            # h is gate_up_output, and down_output aliases it (both start workspace2): put the W2 result
+            # in the dead quanted_down_input region (workspace1) instead, past the bytes of `output`,
+            # which the modular kernel may place at the start of workspace1.
+            hb = buffers["quanted_down_input"].view(-1)
+            off = (output.numel() + 127) // 128 * 128
+            n_down = h.size(0) * output.size(-1)
+            assert hb.dtype == h.dtype and off + n_down <= hb.numel()
+            down = hb[off : off + n_down].view(-1, output.size(-1))
+        if use_cuda:
+            _sw2.cuda_dense_w2(h, W, Sc, down, sid, eid, ntp, cfg["BM"], relu2_clamp)
+        elif qmode:
+            _sw2.dense_w2_q(h, W, Sc, down, sid, eid, ntp, cfg, relu2_clamp, qmode)
+        else:
+            _sw2.dense_w2(h, W, Sc, down, sid, eid, ntp, cfg, relu2_clamp=relu2_clamp)
+        moe_fused_mul_sum(
+            inputs=down.view(*topk_ids.shape, -1),
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            expert_map=None,
+            outputs=output,
+        )
+
+
+import os as _os
+
+# round 4 (diagnostics, default off): save one routed-MoE call per token count M
+# (W1 input, routing, W1 output, k-major W2) at MoE-layer ordinal VLLM_ML5_MOE_CAPTURE_LAYER.
+_MOE_CAP_DIR = _os.environ.get("VLLM_ML5_MOE_CAPTURE", "")
+_MOE_CAP_LAYER = int(_os.environ.get("VLLM_ML5_MOE_CAPTURE_LAYER", "9"))
+_MOE_CAP_MIN_M = int(_os.environ.get("VLLM_ML5_MOE_CAPTURE_MIN_M", "1000"))
+_moe_cap_cnt: dict = {}
+_moe_cap_done: set = set()
+
+
+def _moe_capture(self, x, topk_ids, topk_weights, gu, w1=None) -> None:
+    M = topk_ids.size(0)
+    if M < _MOE_CAP_MIN_M or torch.cuda.is_current_stream_capturing():
+        return
+    n = _moe_cap_cnt.get(M, 0)
+    _moe_cap_cnt[M] = n + 1
+    if n % 28 != _MOE_CAP_LAYER or M in _moe_cap_done:
+        return
+    _moe_cap_done.add(M)
+    d = dict(x=x, topk_ids=topk_ids, topk_weights=topk_weights, gu=gu[: topk_ids.numel()],
+             limit=torch.tensor(float(self.activation_config.activation_clamped_relu2_limit)))
+    d = {k: v.detach().contiguous().cpu() for k, v in d.items()}
+    d["name"] = str(getattr(self, "_cap_name", None))
+    torch.save(d, _os.path.join(_MOE_CAP_DIR, f"moe_M{M}.pt"))
+    if getattr(self, "_sw2", None) is not None and not _os.path.exists(
+            _os.path.join(_MOE_CAP_DIR, "moe_w2.pt")):
+        W, Sc = self._sw2
+        torch.save(dict(W=W.cpu(), Sc=Sc.cpu(), name=d["name"]), _os.path.join(_MOE_CAP_DIR, "moe_w2.pt"))
+    if w1 is not None and not _os.path.exists(_os.path.join(_MOE_CAP_DIR, "moe_w1.pt")):
+        import dataclasses as _dc
+        cfg = self.humming_configs["w13"]
+        try:
+            cfgd = {f.name: repr(getattr(cfg, f.name)) for f in _dc.fields(cfg)}
+        except Exception:  # noqa: BLE001
+            cfgd = {"repr": repr(cfg)}
+        qc = self.quant_config
+        extra = {k: getattr(qc, k) for k in ("w1_scale", "w1_zp", "w1_bias", "g1_alphas")}
+        torch.save(dict(w1=w1.detach().cpu(), cfg=cfgd, cfg_repr=repr(cfg), name=d["name"],
+                        **{k: (v.detach().cpu() if torch.is_tensor(v) else repr(v)) for k, v in extra.items()}),
+                   _os.path.join(_MOE_CAP_DIR, "moe_w1.pt"))
+    logger.info("MOE capture: M=%d name=%s", M, d["name"])
 
 
 class HummingGroupedExperts(HummingExpertsBase):

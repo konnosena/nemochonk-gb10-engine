@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified in 2026 by NemoChonk GB10 contributors for NVIDIA GB10 serving; see NOTICE.
+# Includes modifications Copyright 2026 Tech2wild, licensed under the Apache License,
+# Version 2.0; see NOTICE.
 """BF16 serving of ML5 modules stored without FP8 weight scales in MXFP8 checkpoints.
 
 ML5 checkpoints keep DeltaNet mixers and latent-MoE projections in BF16 without
@@ -9,6 +12,7 @@ checkpoint's safetensors headers once during config verification and appends
 unscaled modules to `ModelOptMxFp8Config.exclude_modules`.
 """
 
+import os
 from pathlib import Path
 
 from vllm.config import ModelConfig, VllmConfig
@@ -26,6 +30,68 @@ logger = init_logger(__name__)
 _DELTA_NET_PROJECTIONS = ("attention.wo_gate", "attention.w_beta", "attention.w_decay")
 _LATENT_PROJECTIONS = ("routed_expert_down_proj", "routed_expert_up_proj")
 _LOAD_FORMATS_WITHOUT_CHECKPOINT = ("sharded_state", "runai_streamer_sharded")
+
+
+def online_mxfp8_enabled() -> bool:
+    """Opt-in (VLLM_ML5_ONLINE_MXFP8=1): quantize the trunk's unscaled BF16
+    DeltaNet and latent-MoE projections to MXFP8 at load time, with the same
+    power-of-two block scales (2^ceil(log2(amax / 448))) the checkpoint uses for
+    its scaled layers. Halves the bytes those layers read per decoded token."""
+    return os.environ.get("VLLM_ML5_ONLINE_MXFP8", "0").lower() in ("1", "true")
+
+
+def mxfp8_lm_head_enabled() -> bool:
+    """Opt-in (VLLM_ML5_MXFP8_LM_HEAD=1, TP=1): also serve the BF16 lm_head through
+    an MXFP8 GEMM (logits come out in BF16, then upcast to the FP32 head dtype).
+    The MTP drafter shares the lm_head module, so it gets the MXFP8 head too."""
+    return os.environ.get("VLLM_ML5_MXFP8_LM_HEAD", "0").lower() in ("1", "true")
+
+
+def online_nvfp4_enabled() -> bool:
+    """Opt-in (VLLM_ML5_ONLINE_NVFP4=1): quantize language-model trunk linears
+    (and MTP linears) online at load time to NVFP4 W4A16."""
+    return os.environ.get("VLLM_ML5_ONLINE_NVFP4", "0").lower() in ("1", "true")
+
+
+def nvfp4_lm_head_enabled() -> bool:
+    """Opt-in (VLLM_ML5_NVFP4_LM_HEAD=1, TP=1): serve lm_head via online NVFP4 W4A16."""
+    return os.environ.get("VLLM_ML5_NVFP4_LM_HEAD", "0").lower() in ("1", "true")
+
+
+def nvfp4_keep_attn() -> bool:
+    """Opt-in (VLLM_ML5_NVFP4_KEEP_ATTN=1): keep SparseMQA qkv_proj/o_proj in MXFP8."""
+    return (
+        os.environ.get("VLLM_ML5_NVFP4_KEEP_ATTN", "0").lower() in ("1", "true")
+        or os.environ.get("VLLM_ML5_KEEP_ATTN", "0").lower() in ("1", "true")
+    )
+
+
+def nvfp4_keep_latent() -> bool:
+    """Opt-in: keep routed latent down/up in MXFP8."""
+    return (
+        os.environ.get("VLLM_ML5_NVFP4_KEEP_LATENT", "0").lower() in ("1", "true")
+        or os.environ.get("VLLM_ML5_KEEP_LATENT", "0").lower() in ("1", "true")
+    )
+
+
+def online_int4_enabled() -> bool:
+    """Opt-in (VLLM_ML5_ONLINE_INT4=1): quantize trunk linears online to INT4 asym W4A16."""
+    return os.environ.get("VLLM_ML5_ONLINE_INT4", "0").lower() in ("1", "true")
+
+
+def int4_lm_head_enabled() -> bool:
+    """Opt-in (VLLM_ML5_INT4_LM_HEAD=1, TP=1): serve lm_head via online INT4 asym W4A16."""
+    return os.environ.get("VLLM_ML5_INT4_LM_HEAD", "0").lower() in ("1", "true")
+
+
+def int4_group_size() -> int:
+    """Group size for online INT4 asym (16, 32, 64 or 128)."""
+    return int(os.environ.get("VLLM_ML5_INT4_GROUP_SIZE", "32"))
+
+
+def int4_head_group_size() -> int:
+    """Group size of the online INT4 lm_head / draft head (default: VLLM_ML5_INT4_GROUP_SIZE)."""
+    return int(os.environ.get("VLLM_ML5_INT4_HEAD_GROUP_SIZE", "") or int4_group_size())
 
 
 def _is_mxfp8_hf_quant_dict(qcfg: object) -> bool:
@@ -126,6 +192,8 @@ def exclude_ml5_draft_latent_projections_without_fp8_scales(
         quant_config, MistralBf16Mxfp4Mxfp8RoutedExpertsConfig
     ):
         return
+    if online_mxfp8_enabled() or online_nvfp4_enabled() or online_int4_enabled():
+        return
     if load_format in _LOAD_FORMATS_WITHOUT_CHECKPOINT:
         return
     hf_config = draft_model_config.hf_config
@@ -161,6 +229,25 @@ def _modules_without_fp8_scales(
 ) -> list[str]:
     """Return ModelOpt `exclude_modules` patterns for unscaled ML5 modules."""
     modules: list[str] = []
+    if online_int4_enabled():
+        logger.info(
+            "VLLM_ML5_ONLINE_INT4=1 (g%d): loading unscaled DeltaNet and latent-MoE "
+            "projections as online INT4 asym W4A16 instead of serving them in BF16",
+            int4_group_size(),
+        )
+        return modules
+    if online_nvfp4_enabled():
+        logger.info(
+            "VLLM_ML5_ONLINE_NVFP4=1: loading unscaled DeltaNet and latent-MoE "
+            "projections as online NVFP4 W4A16 instead of serving them in BF16"
+        )
+        return modules
+    if online_mxfp8_enabled():
+        logger.info(
+            "VLLM_ML5_ONLINE_MXFP8=1: quantizing unscaled DeltaNet and latent-MoE "
+            "projections to MXFP8 at load time instead of serving them in BF16"
+        )
+        return modules
     if not _has_fp8_weight_scales(tensor_names, _DELTA_NET_PROJECTIONS):
         modules.extend(
             f"{layer_prefix}.{i}.self_attn.*"

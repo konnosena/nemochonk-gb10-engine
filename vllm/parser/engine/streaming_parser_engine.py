@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified in 2026 by NemoChonk GB10 contributors for NVIDIA GB10 serving; see NOTICE.
 """Streaming parser engine that orchestrates token ID scanning,
 incremental lexing, and state-machine-driven semantic event emission."""
 
@@ -37,7 +38,34 @@ class _DropInfo:
     extra_token_ids: dict[int, str]
 
 
+_DROP_INFO_CACHE: dict[tuple[int, int], tuple[object, object, _DropInfo | None]] = {}
+# VLLM_PARSER_DROP_MEMO=0 restores the per-request build (A/B checks)
+_DROP_INFO_MEMO = __import__("os").environ.get("VLLM_PARSER_DROP_MEMO", "1") != "0"
+
+
 def _build_drop_info(
+    config: ParserEngineConfig,
+    tokenizer,
+) -> _DropInfo | None:
+    """Memoized per (config, tokenizer) object (round 6).
+
+    The result (an immutable `LexerShape` plus a token-id map that callers only
+    read) depends on nothing else, but building it compiles one regex per
+    special token (~2000 for tekken: 60-200 ms). Chat requests construct the
+    parser per request, so this was paid on every chat completion. The entry
+    keeps references to its config and tokenizer so their ids stay unique."""
+    if not _DROP_INFO_MEMO:
+        return _build_drop_info_uncached(config, tokenizer)
+    key = (id(config), id(tokenizer))
+    hit = _DROP_INFO_CACHE.get(key)
+    if hit is not None and hit[0] is config and hit[1] is tokenizer:
+        return hit[2]
+    info = _build_drop_info_uncached(config, tokenizer)
+    _DROP_INFO_CACHE[key] = (config, tokenizer, info)
+    return info
+
+
+def _build_drop_info_uncached(
     config: ParserEngineConfig,
     tokenizer,
 ) -> _DropInfo | None:

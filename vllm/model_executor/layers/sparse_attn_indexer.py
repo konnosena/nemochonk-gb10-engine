@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified in 2026 by NemoChonk GB10 contributors for NVIDIA GB10 serving; see NOTICE.
 """Custom Sparse Attention Indexer layers."""
 
 import math
@@ -11,6 +12,7 @@ import torch.distributed as dist
 from torch import nn
 
 import vllm.envs as envs
+from vllm.logger import init_logger
 from vllm import _cpu_ops as cpu_ops
 from vllm import _custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
@@ -611,6 +613,199 @@ def should_skip_indexer_scoring(
     )
 
 
+# VLLM_IDX_PREFILL_HEADS=16: run the prefill MQA logits on the first 16 query
+# heads (round 6). Only valid when every head past the first
+# 16 has zero weight, which _idx_prefill_heads_ok checks once per process.
+logger = init_logger(__name__)
+_IDX_PREFILL_HEADS = int(__import__("os").environ.get("VLLM_IDX_PREFILL_HEADS", "0"))
+_IDX_PREFILL_HEADS_CHECKED: list[bool] = []
+
+
+def _idx_prefill_heads_ok(weights: torch.Tensor) -> bool:
+    if _IDX_PREFILL_HEADS_CHECKED:
+        return _IDX_PREFILL_HEADS_CHECKED[0]
+    if torch.cuda.is_current_stream_capturing() or weights.shape[0] == 0:
+        return False
+    ok = bool((weights[:, _IDX_PREFILL_HEADS:] == 0).all().item())
+    _IDX_PREFILL_HEADS_CHECKED.append(ok)
+    if not ok:
+        logger.warning("VLLM_IDX_PREFILL_HEADS ignored: padded heads carry weight")
+    return ok
+
+
+# DEBUG (round 7): VLLM_IDX_DUMP=<dir> saves the indexer prefill inputs of every layer of
+# the first chunk whose longest row has >= VLLM_IDX_DUMP_MIN keys (fused indexer tests on real data).
+_IDX_DUMP = __import__("os").environ.get("VLLM_IDX_DUMP", "")
+_IDX_DUMP_MIN = int(__import__("os").environ.get("VLLM_IDX_DUMP_MIN", "100000"))
+_IDX_DUMP_N: list[int] = [0]
+
+
+def _idx_dump(q, w, k, ks_scale, cks, cke, max_seqlen_k):
+    if max_seqlen_k < _IDX_DUMP_MIN or _IDX_DUMP_N[0] >= 8:
+        return
+    import os
+    os.makedirs(_IDX_DUMP, exist_ok=True)
+    n = _IDX_DUMP_N[0]
+    _IDX_DUMP_N[0] += 1
+    nk = int(cke.max())
+    torch.save(
+        {
+            "q4": q[:, :4].contiguous().cpu(),
+            "w4": w[:, :4].contiguous().cpu(),
+            "pad_w_zero": bool((w[:, 4:] == 0).all()) if w.shape[1] > 4 else True,
+            "k": k[:nk].contiguous().cpu(),
+            "ksc": ks_scale[:nk].contiguous().cpu(),
+            "ks": cks.contiguous().cpu(),
+            "ke": cke.contiguous().cpu(),
+        },
+        os.path.join(_IDX_DUMP, f"idx_{n}.pt"),
+    )
+    logger.warning("VLLM_IDX_DUMP: saved %s/idx_%d.pt (%d rows, %d keys)", _IDX_DUMP, n, q.shape[0], nk)
+
+
+# VLLM_IDX_FUSED_TOPK=1 (round 7): the fused indexer prefill kernels (fidx/_fidx_C.so) compute
+# the MQA logits of the 4 real query heads and select the per-row top-k without writing the logits out. Same
+# logits bit for bit as DeepGEMM on the zero-padded heads, and the same selected set as top_k_per_row_prefill
+# (row-relative indices, -1 fill), except for the order in which exact ties at the cut-off are taken.
+_IDX_FUSED = __import__("os").environ.get("VLLM_IDX_FUSED_TOPK", "0") == "1"
+_IDX_FUSED_HEADS = 4
+# Chunks with fewer rows keep the dense path: fidx gives each 16-row block a whole row range of keys, so a few
+# rows over a long context (a short new query on a cached prefix) leave most SMs idle.
+_IDX_FUSED_MIN_ROWS = int(__import__("os").environ.get("VLLM_IDX_FUSED_MIN_ROWS", "320"))
+_FIDX: list = []
+_IDX_HEADS_ZERO: dict[int, bool] = {}
+# VLLM_IDX_ONEPASS=1 (round 8): single logits pass (fidx_topk1). A strided pre-pass over every
+# STRIDE-th key sets a per-row floor (the MULT * topk / STRIDE-th best sampled bin); the full pass keeps the keys at or
+# above the floor in a [rows, CAPC] candidate list and selects the exact top-k from it, so the second logits pass
+# (EMIT) goes away. Rows whose floor holds fewer than topk keys or more than CAPC go through the old passes (gated).
+# Used when the chunk has at least MIN_KEYS keys (below that the list select costs more than the pass it saves).
+_IDX_ONEPASS = __import__("os").environ.get("VLLM_IDX_ONEPASS", "0") == "1"
+_IDX_ONEPASS_MIN_KEYS = int(__import__("os").environ.get("VLLM_IDX_ONEPASS_MIN_KEYS", "16384"))
+_IDX_ONEPASS_CAPC = int(__import__("os").environ.get("VLLM_IDX_ONEPASS_CAPC", "6144"))
+_IDX_ONEPASS_STRIDE = int(__import__("os").environ.get("VLLM_IDX_ONEPASS_STRIDE", "16"))
+_IDX_ONEPASS_MULT = float(__import__("os").environ.get("VLLM_IDX_ONEPASS_MULT", "1.5"))
+_IDX_ONEPASS_STATS = __import__("os").environ.get("VLLM_IDX_ONEPASS_STATS", "0") == "1"
+_IDX_ONEPASS_ACC = [0, 0, 0]  # calls, rows, redo rows (STATS only)
+
+
+def _fidx_lib():
+    if not _FIDX:
+        import ctypes
+        import os
+
+        import vllm
+
+        path = os.path.join(
+            os.path.dirname(vllm.__file__),
+            "models", "mistral", "mistral_large5", "nvidia", "fidx", "_fidx_C.so",
+        )
+        lib = None
+        try:
+            lib = ctypes.CDLL(path)
+            vp, ci = ctypes.c_void_p, ctypes.c_int
+            lib.fidx_topk.argtypes = [vp] * 6 + [ci, ci, ci, vp, ci, vp, vp, vp]
+            lib.fidx_topk.restype = ci
+            lib.fidx_cap.restype = ci
+            lib.fidx_stw.restype = ci
+            lib.cap, lib.stw = lib.fidx_cap(), lib.fidx_stw()
+            lib.has_one = hasattr(lib, "fidx_topk1")
+            if lib.has_one:
+                lib.fidx_topk1.argtypes = [vp] * 6 + [ci, ci, ci, vp, ci, vp, vp, vp, ci, ci, ci, vp, vp]
+                lib.fidx_topk1.restype = ci
+            logger.info("VLLM_IDX_FUSED_TOPK: fused indexer prefill from %s", path)
+            if _IDX_ONEPASS:
+                logger.info(
+                    "VLLM_IDX_ONEPASS: %s (capc %d, stride %d, mult %.2f, min keys %d)",
+                    "single logits pass" if lib.has_one else "not in this build, ignored",
+                    _IDX_ONEPASS_CAPC, _IDX_ONEPASS_STRIDE, _IDX_ONEPASS_MULT, _IDX_ONEPASS_MIN_KEYS,
+                )
+        except OSError as e:
+            logger.warning("VLLM_IDX_FUSED_TOPK ignored: %s", e)
+            lib = None
+        _FIDX.append(lib)
+    return _FIDX[0]
+
+
+def _idx_heads_zero(weights: torch.Tensor, heads: int) -> bool:
+    ok = _IDX_HEADS_ZERO.get(heads)
+    if ok is None:
+        if torch.cuda.is_current_stream_capturing() or weights.shape[0] == 0:
+            return False
+        ok = weights.shape[1] <= heads or bool((weights[:, heads:] == 0).all().item())
+        _IDX_HEADS_ZERO[heads] = ok
+        if not ok:
+            logger.warning("VLLM_IDX_FUSED_TOPK ignored: heads past %d carry weight", heads)
+    return ok
+
+
+def _fidx_topk_prefill(
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    k: torch.Tensor,
+    k_scale: torch.Tensor,
+    cu_seqlen_ks: torch.Tensor,
+    cu_seqlen_ke: torch.Tensor,
+    topk_tokens: int,
+    topk_indices: torch.Tensor,
+) -> bool:
+    """Fused logits + top-k for one prefill chunk; False if it cannot run (the caller takes the dense path)."""
+    if q.shape[0] < _IDX_FUSED_MIN_ROWS:
+        return False
+    lib = _fidx_lib()
+    if (
+        lib is None
+        or q.dim() != 3
+        or q.shape[2] != 128
+        or not k.is_contiguous()
+        or k.dim() != 2
+        or k.shape[1] != 128
+        or k_scale.dtype != torch.float32
+        or not k_scale.is_contiguous()
+        or topk_indices.dtype != torch.int32
+        or topk_indices.stride(1) != 1
+        or cu_seqlen_ks.dtype != torch.int32
+        or cu_seqlen_ke.dtype != torch.int32
+    ):
+        return False
+    rows = q.shape[0]
+    q4 = q[:, :_IDX_FUSED_HEADS].contiguous()
+    w4 = weights[:, :_IDX_FUSED_HEADS].contiguous()
+    ks = cu_seqlen_ks.contiguous()
+    ke = cu_seqlen_ke.contiguous()
+    st = torch.empty((rows, lib.stw), dtype=torch.int32, device=q.device)
+    cand = torch.empty((rows * lib.cap * 2,), dtype=torch.int32, device=q.device)
+    if _IDX_ONEPASS and lib.has_one and k.shape[0] >= _IDX_ONEPASS_MIN_KEYS:
+        capc = max(_IDX_ONEPASS_CAPC, topk_tokens)
+        cand2 = torch.empty((2 * rows * capc,), dtype=torch.int32, device=q.device)
+        redo = torch.empty((1,), dtype=torch.int32, device=q.device)
+        rsmp = max(1, int(topk_tokens * _IDX_ONEPASS_MULT / _IDX_ONEPASS_STRIDE))
+        err = lib.fidx_topk1(
+            q4.data_ptr(), w4.data_ptr(), k.data_ptr(), k_scale.data_ptr(), ks.data_ptr(), ke.data_ptr(),
+            rows, k.shape[0], topk_tokens, topk_indices.data_ptr(), topk_indices.stride(0),
+            st.data_ptr(), cand.data_ptr(), cand2.data_ptr(), capc, _IDX_ONEPASS_STRIDE, rsmp, redo.data_ptr(),
+            torch.cuda.current_stream().cuda_stream,
+        )
+        if err:
+            raise RuntimeError(f"fidx_topk1 failed ({err})")
+        if _IDX_ONEPASS_STATS and not torch.cuda.is_current_stream_capturing():
+            acc = _IDX_ONEPASS_ACC  # redo rows summed on the device, read every 64 calls
+            if not isinstance(acc[2], torch.Tensor):
+                acc[2] = torch.zeros((1,), dtype=torch.int32, device=q.device)
+            acc[2] += redo
+            acc[0] += 1; acc[1] += rows
+            if acc[0] % 64 == 0:
+                logger.info("VLLM_IDX_ONEPASS stats: %d calls, %d rows, %d redo rows", acc[0], acc[1], int(acc[2].item()))
+        return True
+    err = lib.fidx_topk(
+        q4.data_ptr(), w4.data_ptr(), k.data_ptr(), k_scale.data_ptr(), ks.data_ptr(), ke.data_ptr(),
+        rows, k.shape[0], topk_tokens, topk_indices.data_ptr(), topk_indices.stride(0),
+        st.data_ptr(), cand.data_ptr(), torch.cuda.current_stream().cuda_stream,
+    )
+    if err:
+        raise RuntimeError(f"fidx_topk failed ({err})")
+    return True
+
+
 @eager_break_during_capture
 def sparse_attn_indexer(
     hidden_states: torch.Tensor,
@@ -908,6 +1103,23 @@ def sparse_attn_indexer(
             prefill_q, prefill_weights = q_quant[indices], weights[indices]
             if q_scale is not None:
                 prefill_q_scale = q_scale[indices]
+        # round 6: the ML5 indexer has 4 real heads that the
+        # model pads to DeepGEMM's 32 with zero q and zero weights. The sm120
+        # prefill MQA-logits kernel also takes 16 heads, and dropping the zero
+        # heads leaves the logits bit-identical (each padded head adds +0.0f)
+        # while halving the MMA work. Decode keeps the 32-head layout.
+        if (
+            _IDX_PREFILL_HEADS
+            and not fused_mqa_topk
+            and not use_fp4_cache
+            and prefill_q_scale is None
+            and prefill_q.dim() == 3
+            and prefill_q.shape[1] > _IDX_PREFILL_HEADS
+            and not current_platform.is_xpu()
+            and _idx_prefill_heads_ok(prefill_weights)
+        ):
+            prefill_q = prefill_q[:, :_IDX_PREFILL_HEADS].contiguous()
+            prefill_weights = prefill_weights[:, :_IDX_PREFILL_HEADS].contiguous()
         for chunk in prefill_chunks:
             cu_seqlen_ks = chunk.cu_seqlen_ks
             cu_seqlen_ke = chunk.cu_seqlen_ke
@@ -976,6 +1188,30 @@ def sparse_attn_indexer(
                     topk_indices,
                 )
                 logits = q_slice.new_empty((q_slice.shape[0], 0), dtype=torch.float32)
+            elif (
+                _IDX_FUSED
+                and not use_fp4_cache
+                and q_scale_slice is None
+                and candidate_blocks is None
+                and deinterleave_idx is None
+                and prefill_dcp_world_size == 1
+                and not current_platform.is_xpu()
+                and not mqa_logits_use_mx_scales()
+                and q_slice.dtype == fp8_dtype
+                and prefill_weights.dtype == torch.float32
+                and _idx_heads_zero(prefill_weights, _IDX_FUSED_HEADS)
+                and _fidx_topk_prefill(
+                    q_slice,
+                    prefill_weights[row_start:row_end],
+                    k_quant,
+                    k_scale.view(torch.float32).squeeze(-1),
+                    cu_seqlen_ks,
+                    cu_seqlen_ke,
+                    topk_tokens,
+                    topk_indices,
+                )
+            ):
+                logits = q_slice.new_empty((q_slice.shape[0], 0), dtype=torch.float32)
             else:
                 # DeepGEMM scalar-type tags (zero-copy): MXFP4 values → int8
                 # (kPackedFP4), scales → int32 squeezed to 1-D kv_sf / 2-D q_sf.
@@ -989,6 +1225,10 @@ def sparse_attn_indexer(
                     k_scale_cast = k_scale.view(
                         torch.int32 if mqa_logits_use_mx_scales() else torch.float32
                     ).squeeze(-1)
+                if _IDX_DUMP and not use_fp4_cache and q_scale_slice is None:
+                    _idx_dump(q_slice_cast, prefill_weights[row_start:row_end],
+                              k_quant_cast, k_scale_cast, cu_seqlen_ks, cu_seqlen_ke,
+                              chunk.max_seqlen_k)
                 # Chunks planned for fused_mqa_topk are not bounded by the logits
                 # budget: split their rows (budget-planned chunks, the only ones
                 # under pure DCP, are one window, so the merge below sees all

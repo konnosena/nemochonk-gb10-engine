@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified in 2026 by NemoChonk GB10 contributors for NVIDIA GB10 serving; see NOTICE.
 import torch
 
 from vllm.triton_utils import tl, triton
@@ -316,6 +317,10 @@ def _gumbel_sample_kernel(
     USE_FP64: tl.constexpr,
     PER_TOKEN_COL: tl.constexpr,
     HAS_BIAS: tl.constexpr,
+    minp_ptr=None,
+    minp_part_ptr=None,
+    MINP_NCH: tl.constexpr = 1,
+    HAS_MINP: tl.constexpr = False,
 ):
     token_idx = tl.program_id(0).to(tl.int64)
     block_idx = tl.program_id(1)
@@ -326,6 +331,14 @@ def _gumbel_sample_kernel(
         mask=mask,
         other=float("-inf"),
     )
+    if HAS_MINP:
+        # round 12: min_p threshold of _min_p_chunk_apply_kernel, applied on load
+        minp_req = tl.load(expanded_idx_mapping_ptr + token_idx).to(tl.int64)
+        min_p = tl.load(minp_ptr + minp_req, mask=minp_req >= 0, other=0.0).to(tl.float32)
+        if min_p != 0.0:
+            row_max = tl.max(tl.load(minp_part_ptr + token_idx * MINP_NCH + tl.arange(0, MINP_NCH)))
+            threshold = row_max + tl.log(min_p)
+            logits = tl.where(logits < threshold, float("-inf"), logits)
     if HAS_BIAS:
         # Rounded to the logits dtype, as `logits + bias` would be.
         bias = tl.load(bias_ptr + token_idx * bias_stride + block, mask=mask, other=0.0)
@@ -404,6 +417,8 @@ def gumbel_sample(
     logits_cache_source: torch.Tensor | None = None,
     logits_cache_row_mapping: torch.Tensor | None = None,  # [max_num_reqs]
     bias: torch.Tensor | None = None,  # [num_tokens, vocab_size]
+    min_p: torch.Tensor | None = None,  # [max_num_reqs], with min_p_part
+    min_p_part: torch.Tensor | None = None,  # [num_tokens, NCH] chunk maxima (min_p.min_p_chunk_max)
 ) -> torch.Tensor:
     # Enforce contiguity on non-strided input tensors
     expanded_idx_mapping = expanded_idx_mapping.contiguous()
@@ -475,6 +490,10 @@ def gumbel_sample(
         USE_FP64=use_fp64,
         PER_TOKEN_COL=per_token_col,
         HAS_BIAS=bias is not None,
+        minp_ptr=min_p if min_p_part is not None else None,
+        minp_part_ptr=min_p_part,
+        MINP_NCH=min_p_part.shape[1] if min_p_part is not None else 1,
+        HAS_MINP=min_p_part is not None,
     )
     sampled = logits.new_empty(num_tokens, dtype=torch.int64)
     _gumbel_combine_kernel[(num_tokens,)](

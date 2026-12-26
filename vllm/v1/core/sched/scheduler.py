@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified in 2026 by NemoChonk GB10 contributors for NVIDIA GB10 serving; see NOTICE.
 import itertools
 import time
 from collections import defaultdict, deque
@@ -7,6 +8,8 @@ from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from math import lcm
 from typing import Any
+
+import os as _os
 
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
@@ -100,6 +103,9 @@ from vllm.v1.token_buffer import extend_from_slice
 from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
+
+
+_NEMO_TRACE = bool(_os.environ.get("NEMO_TRACE"))
 
 
 class Scheduler(SchedulerInterface):
@@ -553,6 +559,14 @@ class Scheduler(SchedulerInterface):
         # Workers poll for finished transfers while it is non-empty.
         self._kv_transfer_req_ids: set[str] = set()
 
+        # NemoChonk: decode-protecting prefill budget (env NEMO_SCHED=1).
+        from vllm.v1.core.sched.nemo_sched import NemoSchedCtl
+
+        self._nemo = NemoSchedCtl(
+            self.cache_config.block_size, self.prefill_chunk_alignment
+        )
+        self._nemo_chunk_cap: int | None = None
+
     def _drafts_unused(
         self, request: Request, num_computed_tokens: int, num_new_tokens: int
     ) -> bool:
@@ -711,6 +725,8 @@ class Scheduler(SchedulerInterface):
             long_prefill_threshold = self.scheduler_config.long_prefill_token_threshold
             if long_prefill_threshold > 0:
                 max_prefill_tokens = min(max_prefill_tokens, long_prefill_threshold)
+            if self._nemo_chunk_cap is not None:
+                max_prefill_tokens = min(max_prefill_tokens, self._nemo_chunk_cap)
             aligned_end = end // block_size * block_size
             if aligned_end > start or block_size <= max_prefill_tokens:
                 end = aligned_end
@@ -871,6 +887,8 @@ class Scheduler(SchedulerInterface):
         long_prefill_token_threshold = self._effective_long_prefill_threshold(
             num_running + num_waiting
         )
+        nemo = self._nemo
+        nemo.begin_step(self, token_budget)
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -924,11 +942,21 @@ class Scheduler(SchedulerInterface):
                 - self.num_sampled_tokens_per_step,
             )
 
+            if nemo.active and num_new_tokens > 1:
+                num_new_tokens = nemo.grant(
+                    request, request.num_computed_tokens, num_new_tokens
+                )
+                if num_new_tokens <= 0:
+                    req_index += 1
+                    continue
+                self._nemo_chunk_cap = num_new_tokens
+
             # Apply Mamba alignment before encoder caps.
             if self.need_mamba_block_aligned_split:
                 num_new_tokens = self._mamba_block_aligned_split(
                     request, num_new_tokens
                 )
+            self._nemo_chunk_cap = None
 
             # Schedule encoder inputs.
             encoder_inputs_to_schedule = None
@@ -1103,6 +1131,7 @@ class Scheduler(SchedulerInterface):
             num_scheduled_tokens[request_id] = num_new_tokens
             token_budget -= num_new_tokens
             input_budget -= num_new_tokens + draft_slots
+            nemo.consume(request, request.num_computed_tokens, num_new_tokens)
             req_index += 1
             drafts_needed = drafts_needed or not self._drafts_unused(
                 request, request.num_computed_tokens, num_new_tokens
@@ -1541,6 +1570,15 @@ class Scheduler(SchedulerInterface):
                     num_new_tokens = min(num_new_tokens, request_token_budget)
                     assert num_new_tokens > 0
 
+                    if nemo.active and num_new_tokens > 1:
+                        num_new_tokens = nemo.grant(
+                            request, num_computed_tokens, num_new_tokens
+                        )
+                        if num_new_tokens <= 0:
+                            skip_request(request_queue)
+                            continue
+                        self._nemo_chunk_cap = num_new_tokens
+
                     # Apply Mamba alignment before encoder caps.
                     if self.need_mamba_block_aligned_split:
                         num_new_tokens = self._mamba_block_aligned_split(
@@ -1549,6 +1587,7 @@ class Scheduler(SchedulerInterface):
                             num_new_local_computed_tokens,
                             num_external_computed_tokens,
                         )
+                        self._nemo_chunk_cap = None
                         if num_new_tokens == 0:
                             break
                         if (
@@ -1790,6 +1829,7 @@ class Scheduler(SchedulerInterface):
                 num_scheduled_tokens[request_id] = num_new_tokens
                 token_budget -= num_new_tokens
                 input_budget -= num_new_tokens + draft_slots
+                nemo.consume(request, num_computed_tokens, num_new_tokens)
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens
                 self._set_kv_fetch_stage(request, None)
@@ -2030,6 +2070,13 @@ class Scheduler(SchedulerInterface):
 
         if hold is not None:
             hold.on_scheduled(scheduler_output, self.requests)
+        nemo.end_step(scheduler_output)
+        if _NEMO_TRACE and total_num_scheduled_tokens:
+            self._trace(
+                f"S,{time.time():.4f},{id(scheduler_output)},{total_num_scheduled_tokens},"
+                f"{len(self.running)},{len(self.waiting)},"
+                f"{'|'.join(r.request_id for r in scheduled_new_reqs)}\n"
+            )
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
         if (
@@ -2646,6 +2693,10 @@ class Scheduler(SchedulerInterface):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
+        if self._nemo.enabled:
+            self._nemo.observe(scheduler_output)
+        if _NEMO_TRACE and scheduler_output.total_num_scheduled_tokens:
+            self._trace(f"O,{time.time():.4f},{id(scheduler_output)}\n")
         # A step with tokens can make schedule() produce work again.
         if (
             scheduler_output.total_num_scheduled_tokens
@@ -3462,7 +3513,21 @@ class Scheduler(SchedulerInterface):
     def has_request(self, request_id: str) -> bool:
         return request_id in self.requests
 
+    def _trace(self, line: str) -> None:
+        f = getattr(self, "_trace_f", False)
+        if f is False:
+            path = _os.environ.get("NEMO_TRACE")
+            f = open(path, "a", buffering=1) if path else None  # noqa: SIM115
+            self._trace_f = f
+        if f is not None:
+            f.write(line)
+
     def add_request(self, request: Request) -> None:
+        if _NEMO_TRACE:
+            self._trace(
+                f"A,{time.time():.4f},{request.request_id},{request.arrival_time:.4f},"
+                f"{request.num_prompt_tokens}\n"
+            )
         self._idle_step = None
         existing = self.requests.get(request.request_id)
         if existing is not None:

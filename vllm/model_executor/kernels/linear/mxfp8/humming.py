@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified in 2026 by NemoChonk GB10 contributors for NVIDIA GB10 serving; see NOTICE.
 
 import torch
 
@@ -74,6 +75,21 @@ class HummingMxfp8LinearKernel(Mxfp8LinearKernel):
         )
         self.compute_config = get_humming_linear_compute_config()
         self.locks = create_humming_locks(layer.weight.device)
+        # round 8: GB10 block configs for the ML5 latent projections (VLLM_ML5_TRUNK_TUNE=1)
+        from vllm.models.mistral.mistral_large5.nvidia.trunk_mx8 import humming_tuning
+
+        # round 11: look the GEMM up by its logical [N, K] (the Humming-standard weight may be stored packed)
+        n_ = getattr(layer, "output_size_per_partition", None) or layer.weight.shape[0]
+        k_ = getattr(layer, "input_size_per_partition", None) or layer.weight.shape[1]
+        self.tuning_config = humming_tuning(self.layer_config, self.compute_config, False, int(n_), int(k_))
+        # round 9: the ML5 wide norm may hand this layer its input in process_input's MXFP8
+        # layout (VLLM_ML5_WIDE_HQ=1; apply_humming_linear takes it as is)
+        import os as _os
+
+        hb = layer.weight_schema.hadamard_block_size
+        if _os.environ.get("VLLM_ML5_WIDE_HQ", "0") == "1" and (hb is None or hb <= 1) and \
+                '"use_m_major_input_scale": true' not in str(self.compute_config):
+            layer._ml5_hq = (2, 0)
 
     def apply_weights(
         self,
@@ -88,4 +104,5 @@ class HummingMxfp8LinearKernel(Mxfp8LinearKernel):
             layer_config=self.layer_config,
             compute_config=self.compute_config,
             locks=self.locks,
+            tuning_config=getattr(self, 'tuning_config', None),
         )

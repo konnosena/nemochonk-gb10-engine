@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified in 2026 by NemoChonk GB10 contributors for NVIDIA GB10 serving; see NOTICE.
 
 from collections.abc import Sequence
 
@@ -21,6 +22,7 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, get_num_sampled_and_rejec
 from vllm.v1.worker.gpu.metrics.logits import get_num_nans
 from vllm.v1.worker.gpu.sample.bad_words import BadWordsState
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+from vllm.v1.worker.gpu.sample.min_p import MINP_FUSE, min_p_chunk_max
 from vllm.v1.worker.gpu.sample.logit_bias import LogitBiasState
 from vllm.v1.worker.gpu.sample.logits_processor.interface import (
     LogitsContext,
@@ -38,6 +40,8 @@ from vllm.v1.worker.gpu.sample.thinking_budget import ThinkingBudgetState
 from vllm.v1.worker.gpu.sample.trace_replay import TraceReplayState
 from vllm.v1.worker.gpu.states import RequestState
 
+
+_SAMPLER_INPLACE = __import__("os").environ.get("VLLM_ML5_SAMPLER_INPLACE", "1") == "1"
 
 class Sampler:
     def __init__(
@@ -234,6 +238,8 @@ class Sampler:
         expanded_local_pos: torch.Tensor,
         seq_lens_upper_bound_np: np.ndarray,
         skip_top_k_top_p: bool = False,
+        inplace: bool = False,
+        skip_min_p: bool = False,
     ) -> torch.Tensor:
         needs_processing = np.any(self.needs_logits_processing[idx_mapping_np])
         if not needs_processing and not (
@@ -246,9 +252,19 @@ class Sampler:
         # batch invariance, processed logprobs take this copy even when nothing
         # is processed, since the logprob kernel sums FP32 and BF16 inputs in a
         # different order.
-        logits = torch.empty_like(
-            logits, dtype=torch.float32, memory_format=torch.contiguous_format
-        ).copy_(logits)
+        # round 12: `inplace` (Sampler.sample without raw logprobs; VLLM_ML5_SAMPLER_INPLACE=1,
+        # default) -> FP32 contiguous logits, which the caller does not read again, are processed in place: the
+        # logits processor already upcast them to a new tensor (one 33.5 MB copy less per step at 32 rows).
+        if not (
+            inplace
+            and _SAMPLER_INPLACE
+            and not envs.VLLM_BATCH_INVARIANT
+            and logits.dtype == torch.float32
+            and logits.is_contiguous()
+        ):
+            logits = torch.empty_like(
+                logits, dtype=torch.float32, memory_format=torch.contiguous_format
+            ).copy_(logits)
         if not needs_processing:
             return logits
 
@@ -275,8 +291,9 @@ class Sampler:
             logits, expanded_idx_mapping, idx_mapping_np
         )
 
-        # Apply min_p in place.
-        self.sampling_states.apply_min_p(logits, expanded_idx_mapping, idx_mapping_np)
+        # Apply min_p in place (unless the caller applies it in the Gumbel kernel).
+        if not skip_min_p:
+            self.sampling_states.apply_min_p(logits, expanded_idx_mapping, idx_mapping_np)
 
         if skip_top_k_top_p:
             return logits
@@ -298,6 +315,20 @@ class Sampler:
         seq_lens_upper_bound_np: np.ndarray,
         return_logprobs: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        # round 12 (min_p.MINP_FUSE): when the processed logits are not returned (no processed
+        # logprobs, no sampling mask) and nothing reads them before the Gumbel kernel (no top_k / top_p), min_p is
+        # applied there from the chunk maxima instead of a read-modify-write pass over the logits.
+        top_k, top_p = self.sampling_states.get_top_k_top_p(
+            expanded_idx_mapping, idx_mapping_np
+        )
+        defer_min_p = (
+            MINP_FUSE
+            and top_k is None
+            and top_p is None
+            and not self.return_sampling_mask
+            and not (return_logprobs and self.logprobs_mode in PROCESSED_LOGPROBS_MODES)
+            and not np.all(self.sampling_states.min_p.np[idx_mapping_np] == 0.0)
+        )
         processed_logits = self.apply_sampling_params(
             logits,
             expanded_idx_mapping,
@@ -308,10 +339,18 @@ class Sampler:
             expanded_local_pos,
             seq_lens_upper_bound_np,
             skip_top_k_top_p=True,
+            inplace=not return_logprobs or self.logprobs_mode in PROCESSED_LOGPROBS_MODES,
+            skip_min_p=defer_min_p,
         )
-        top_k, top_p = self.sampling_states.get_top_k_top_p(
-            expanded_idx_mapping, idx_mapping_np
-        )
+        min_p_part = None
+        if defer_min_p:
+            min_p_part = min_p_chunk_max(
+                processed_logits, expanded_idx_mapping, self.sampling_states.min_p.gpu
+            )
+            if min_p_part is None:
+                self.sampling_states.apply_min_p(
+                    processed_logits, expanded_idx_mapping, idx_mapping_np
+                )
         # Don't use a fused sampler if no requests use top_k/top_p, if there are
         # any greedy requests or per-request seeds, or if post-processed
         # logprobs need to be returned for any requests.
@@ -333,6 +372,7 @@ class Sampler:
             top_k,
             top_p,
             use_fused_sampler,
+            min_p_part,
         )
 
     def _sample_random(
@@ -344,6 +384,7 @@ class Sampler:
         top_k: torch.Tensor | None,
         top_p: torch.Tensor | None,
         use_fused_sampler: bool,
+        min_p_part: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if use_fused_sampler:
             if self.use_flashinfer:
@@ -363,5 +404,7 @@ class Sampler:
                 apply_temperature=False,
                 is_drafting=False,
                 use_fp64=self.use_fp64_gumbel,
+                min_p=self.sampling_states.min_p.gpu if min_p_part is not None else None,
+                min_p_part=min_p_part,
             )
         return sampled, processed_logits

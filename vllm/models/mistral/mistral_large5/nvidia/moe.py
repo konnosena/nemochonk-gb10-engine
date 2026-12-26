@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified in 2026 by NemoChonk GB10 contributors for NVIDIA GB10 serving; see NOTICE.
+# Includes modifications Copyright 2026 Tech2wild, licensed under the Apache License,
+# Version 2.0; see NOTICE.
 """Latent shortcut MoE with clamped squared-ReLU activation for Mistral Large 5."""
 
 from collections.abc import Callable
@@ -42,6 +45,7 @@ from vllm.models.mistral.mistral_large5.nvidia.sp_residual import local_router_l
 from vllm.models.mistral.mistral_large5.nvidia.wide_residual import WideResidualReadout
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.models.mistral.mistral_large5.nvidia import moe_prune as _moe_prune
 
 RouterBiasSpace = Literal["logit", "score"]
 
@@ -148,6 +152,8 @@ def sigmoid_bias_topk(
             HAS_PADDING=is_padding is not None,
             num_warps=num_warps,
         )
+        if (_moe_prune.PRUNE_ENABLED or _moe_prune.PRUNE_STATS) and num_tokens <= _moe_prune.PRUNE_MAX_TOKENS:
+            _moe_prune.prune_singleton_tail_(topk_weights, topk_ids, routed_scale, num_experts=num_experts)
     return topk_weights, topk_ids
 
 
@@ -262,7 +268,11 @@ class ClampedReLU2RoutedExperts(RoutedExperts):
             quant_config is not None
             and moe_config.moe_backend == "auto"
             and current_platform.is_cuda()
-            and current_platform.is_device_capability(90)
+            and (
+                current_platform.is_device_capability(90)
+                # GB10 / consumer Blackwell (SM12x): Humming has MXMMA kernels.
+                or current_platform.is_device_capability_family(120)
+            )
         ):
             moe_config.moe_backend = "humming"
         if (

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified in 2026 by NemoChonk GB10 contributors for NVIDIA GB10 serving; see NOTICE.
 """Monitor unexpected kernel JIT compilation during inference.
 
 After server warmup completes, any kernel JIT compilation or autotuning event
@@ -143,7 +144,13 @@ def _handle_jit_event(
     logger.warning_once(message, *args)
 
 
+# round 11: VLLM_JIT_MONITOR_MAXLEN raises the repr cap of the logged compile details (the default
+# 120 cuts the Triton specialization key, which names the argument alignments that select a kernel variant)
+_REPR_MAX = int(os.environ.get("VLLM_JIT_MONITOR_MAXLEN", "0"))
+
+
 def _safe_repr(value: object, *, max_len: int = 120) -> str:
+    max_len = max(max_len, _REPR_MAX)
     try:
         text = repr(value)
     except Exception:

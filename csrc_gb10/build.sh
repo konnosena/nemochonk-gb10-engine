@@ -8,7 +8,7 @@
 # The kernels are plain CUDA (extern "C" launchers, no PyTorch ABI coupling), so they are built on the host.
 # Each library is written to a temporary file and renamed, so a running server keeps its mapped copy.
 #
-#   csrc_gb10/build.sh            # all kernels
+#   csrc_gb10/build.sh            # all kernels, except fpf7wd (only for the tests)
 #   csrc_gb10/build.sh fidx       # only the named ones (sw2 sw2p fpf fpf6 fpf7 fpf7w fpf7wd fidx wyp wyr wyf tpf smqa)
 #   NVCC=/path/to/nvcc OUT_ROOT=/elsewhere csrc_gb10/build.sh
 #   ARCH=120a csrc_gb10/build.sh fpf6 fpf7   # for a desktop GPU of the same generation (kernel tests)
@@ -35,7 +35,7 @@ TARGETS=(
   "fpf6:sw2/fpf6_kernels.cu:sw2:_fpf6_C.so:"
   "fpf7:sw2/fpf7_kernels.cu:sw2:_fpf7_C.so:"
   "fpf7w:sw2/fpf7w_kernels.cu:sw2:_fpf7w_C.so:"
-  "fpf7wd:sw2/fpf7w_kernels.cu:sw2:_fpf7wd_C.so:-DFPF7_WATCHDOG"  # for the tests
+  "fpf7wd:sw2/fpf7w_kernels.cu:sw2:_fpf7wd_C.so:-DFPF7_WATCHDOG"  # for the tests, built only when named
   "fidx:fidx/fidx_kernels.cu:fidx:_fidx_C.so:"
   "wyp:wyp/wyp_kernels.cu:wyp:_wyp_C.so:"
   "wyr:wyp/wyr_kernels.cu:wyp:_wyr_C.so:"
@@ -50,7 +50,7 @@ want() { local w; for w in "${SELECTED[@]}"; do [ "$w" = "$1" ] && return 0; don
 built=0
 for t in "${TARGETS[@]}"; do
   IFS=: read -r name src sub lib extra <<<"$t"
-  if [ ${#SELECTED[@]} -gt 0 ] && ! want "$name"; then continue; fi
+  if [ ${#SELECTED[@]} -gt 0 ]; then want "$name" || continue; elif [ "$name" = fpf7wd ]; then continue; fi
   out="$OUT_ROOT/$sub"
   mkdir -p "$out"
   echo "[$name] $src -> $out/$lib"

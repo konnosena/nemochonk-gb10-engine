@@ -85,12 +85,13 @@ _LIBF6 = None
 # SW2_FUSED_V7=1 (needs SW2_FUSED_PF=1) -> for M >= SW2_FUSED_V7_MIN_M the fused step runs the v7 kernel
 # (sw2/_fpf7_C.so): x and h as NVFP4, W13 and W2 both on the FP4-rate MMA, W2 rows of neurons that are zero for a
 # whole align block (64 slots) never read. Smaller steps, and layers whose scales it cannot represent, use v6 / v5.
-# SW2_FUSED_V7_VARIANT: bit 0: 0 = slots, then the top-k sum (deterministic), 1 = BF16 atomics into the output (no
-# slot buffer round trip; the summation order, so the last bit, varies between runs). Bit 1 (+2): ask the L2 to keep
-# the activation scratch (evict_last). Bit 2 (+4): x in two NVFP4 terms (smaller error, more compute in W13).
+# SW2_FUSED_V7_VARIANT (default 5): bit 0: 0 = slots, then the top-k sum (deterministic), 1 = BF16 atomics into the
+# output (no slot buffer round trip; the summation order, so the last bit, varies between runs). Bit 1 (+2): ask the
+# L2 to keep the activation scratch (evict_last). Bit 2 (+4): x in two NVFP4 terms; without it W13 is faster, but the
+# error on real activations is above v6's.
 # SW2_FUSED_V7_PF1 / _PF2: L2 prefetch distance in 64-neuron chunks for W13 / W2 (0 = off).
 FUSED_V7 = os.environ.get("SW2_FUSED_V7", "0").lower() in ("1", "true")
-FUSED_V7_VARIANT = int(os.environ.get("SW2_FUSED_V7_VARIANT", "0") or 0)
+FUSED_V7_VARIANT = int(os.environ.get("SW2_FUSED_V7_VARIANT", "5") or 5)
 FUSED_V7_MIN_M = int(os.environ.get("SW2_FUSED_V7_MIN_M", "1200") or 1200)
 FUSED_V7_PF1 = int(os.environ.get("SW2_FUSED_V7_PF1", "0") or 0)
 FUSED_V7_PF2 = int(os.environ.get("SW2_FUSED_V7_PF2", "0") or 0)

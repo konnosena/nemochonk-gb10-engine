@@ -48,6 +48,11 @@ FUSE_RELU2 = os.environ.get("SW2_FUSE_RELU2", "0").lower() in ("1", "true")
 QMODE = int(os.environ.get("SW2_Q", "0") or 0)
 Q_CFG_ENV = os.environ.get("SW2_Q_CFG", "")
 STATS = os.environ.get("SW2_STATS", "0").lower() in ("1", "true")
+# SW2_SCALE4=1: keep the W2 scale bytes as 4 bits, [E, K/32, N/2] with the nibbles split as in the codes, when the
+# layer's bytes are all 0x70..0x7F (exact). A quarter of what the decode kernel reads is scales.
+SCALE4 = os.environ.get("SW2_SCALE4", "0").lower() in ("1", "true")
+if SCALE4 and (A8 or QMODE):
+    raise ValueError("SW2_SCALE4 does not support SW2_A8 and SW2_Q")
 # round 4: SW2_CUDA_PF=1 -> for M > SW2_MAX_TOKENS the W2 step (ReLU^2 fused, BF16) runs as the
 # CUDA tensor-core kernel sw2/_sw2p_C.so, which packs per align block only the k with a nonzero activation
 # (exact up to fp32 summation order). SW2_CUDA_PF_BM = 16 / 32 align block (default: by M).
@@ -113,11 +118,11 @@ def _lib():
         path = os.path.join(os.path.dirname(__file__), "sw2", "_sw2_C.so")
         lib = ctypes.CDLL(path)
         vp, i = ctypes.c_void_p, ctypes.c_int
-        lib.sw2_sparse_launch.argtypes = [vp, i, vp, vp, vp, i, vp, vp, vp, i, i, i, i, i, vp, vp]
+        lib.sw2_sparse_launch.argtypes = [vp, i, vp, vp, vp, i, vp, vp, i, vp, i, i, i, i, i, vp, vp]
         lib.sw2_sparse_launch.restype = i
         lib.sw2_reduce_launch.argtypes = [vp, i, i, vp, vp, i, i, vp, i, vp]
         lib.sw2_reduce_launch.restype = i
-        assert lib.sw2_n() == N_OUT and lib.sw2_bm() == ALIGN_BS and lib.sw2_layout() == 2
+        assert lib.sw2_n() == N_OUT and lib.sw2_bm() == ALIGN_BS and lib.sw2_layout() == 3
         _LIB = lib
     return _LIB
 
@@ -142,8 +147,25 @@ def ksplit_for(m: int) -> int:
 
 # ------------------------------------------------------------------ load-time layout
 @torch.no_grad()
+def is_packed(Sc: torch.Tensor) -> bool:
+    return Sc.shape[-1] == N_OUT // 2
+
+
+def pack_scales(Sc: torch.Tensor) -> torch.Tensor:
+    """[..., N] scale bytes within 0x70..0x7F -> [..., N/2]."""
+    lo, hi = (Sc & 0xF).chunk(2, dim=-1)
+    return lo | (hi << 4)
+
+
+def unpack_scales(Sc: torch.Tensor) -> torch.Tensor:
+    if not is_packed(Sc):
+        return Sc
+    return torch.cat((Sc & 0xF, Sc >> 4), dim=-1) | 0x70
+
+
 def to_kmajor(w2: torch.Tensor, w2_scale: torch.Tensor, chunk: int = 32):
-    """[E, N, K/2] codes + [E, N, K/32] scales -> [E, K, N/2] codes + [E, K/32, N] scales."""
+    """[E, N, K/2] codes + [E, N, K/32] scales -> [E, K, N/2] codes + [E, K/32, N] scales
+    ([E, K/32, N/2] with SW2_SCALE4)."""
     assert w2.dtype == torch.uint8 and w2_scale.dtype == torch.uint8
     E, N, Kh = w2.shape
     K = Kh * 2
@@ -162,6 +184,11 @@ def to_kmajor(w2: torch.Tensor, w2_scale: torch.Tensor, chunk: int = 32):
     smax = int(Sc.max())
     if smax > 128:
         raise ValueError(f"SPARSE_W2: E8M0 scale byte {smax} > 128 not supported by the kernel")
+    if SCALE4:
+        if int(Sc.min()) >= 0x70 and smax <= 0x7F:
+            Sc = pack_scales(Sc)
+        else:
+            logger.warning("SW2_SCALE4: scale bytes outside 0x70..0x7F in this layer, not packed")
     # exactness check on a few experts: same dequantized matrix, transposed
     from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
         dequantize_mxfp4_e8m0,
@@ -190,7 +217,7 @@ def install(layer, W: torch.Tensor, Sc: torch.Tensor) -> None:
             p.data = p.data.new_empty((E, 0))
     layer.sw2_weight = W
     layer.sw2_scale = Sc
-    if CUDA_PF:
+    if CUDA_PF and not is_packed(Sc):
         layer._sw2_cuda_ok = cuda_pf_ok(Sc)
         if not layer._sw2_cuda_ok:
             logger.warning("SW2_CUDA_PF: scale byte > 128 in this layer, Triton dense W2 kept")
@@ -221,10 +248,10 @@ _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
 
 
 def dequant_kmajor(W: torch.Tensor, Sc: torch.Tensor) -> torch.Tensor:
-    """[K, N/2] codes (split packing) + [K/32, N] scales -> fp32 [K, N] (reference / tests)."""
+    """[K, N/2] codes (split packing) + [K/32, N] or packed scales -> fp32 [K, N] (reference / tests)."""
     lut = torch.tensor(_E2M1, dtype=torch.float32, device=W.device)
     vals = torch.cat((lut[(W & 0xF).int()], lut[(W >> 4).int()]), dim=1)
-    sc = Sc.view(torch.float8_e8m0fnu).float().repeat_interleave(32, dim=0)
+    sc = unpack_scales(Sc).view(torch.float8_e8m0fnu).float().repeat_interleave(32, dim=0)
     return vals * sc
 
 
@@ -243,7 +270,7 @@ def _deq_bf16(c, sb):
 def _sw2_dense_kernel(h_ptr, w_ptr, s_ptr, out_ptr, sorted_ids_ptr, expert_ids_ptr, ntp_ptr,
                       num_rows, ldh, ldo, clamp_scale, inv_clamp_scale,
                       K: tl.constexpr, N: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr,
-                      RELU2: tl.constexpr = False):
+                      RELU2: tl.constexpr = False, PACKED: tl.constexpr = False):
     """out[slot, :] = h[slot, :] @ W2[e] for the BM slots of one align block (all N columns).
 
     RELU2 (dev, SW2_FUSE_RELU2): h_ptr is the W13 output and h = bf16(relu(bf16(c*tanh(x/c)))^2)
@@ -263,7 +290,8 @@ def _sw2_dense_kernel(h_ptr, w_ptr, s_ptr, out_ptr, sorted_ids_ptr, expert_ids_p
     rows64 = tl.where(rmask, rows, 0).to(tl.int64)
     n0 = tl.arange(0, BN)
     w_base = w_ptr + e * (K * HALF)
-    s_base = s_ptr + e * ((K // 32) * N)
+    S_ROW: tl.constexpr = HALF if PACKED else N
+    s_base = s_ptr + e * ((K // 32) * S_ROW)
     a0 = tl.zeros((BM, BN), dtype=tl.float32)
     a1 = tl.zeros((BM, BN), dtype=tl.float32)
     a2 = tl.zeros((BM, BN), dtype=tl.float32)
@@ -281,11 +309,15 @@ def _sw2_dense_kernel(h_ptr, w_ptr, s_ptr, out_ptr, sorted_ids_ptr, expert_ids_p
             a = (r * r).to(tl.bfloat16)
         offs_g = k0 // 32 + tl.arange(0, BK // 32)
         wrow = w_base + offs_k[:, None] * HALF
-        srow = s_base + offs_g[:, None] * N
+        srow = s_base + offs_g[:, None] * S_ROW
         for j in tl.static_range(3):
             wb = tl.load(wrow + j * BN + n0[None, :]).to(tl.int32)
             sl = tl.load(srow + j * BN + n0[None, :]).to(tl.int32)
-            sh = tl.load(srow + HALF + j * BN + n0[None, :]).to(tl.int32)
+            if PACKED:
+                sh = (sl >> 4) | 0x70
+                sl = (sl & 0xF) | 0x70
+            else:
+                sh = tl.load(srow + HALF + j * BN + n0[None, :]).to(tl.int32)
             sl = tl.reshape(tl.broadcast_to(sl[:, None, :], (BK // 32, 32, BN)), (BK, BN))
             sh = tl.reshape(tl.broadcast_to(sh[:, None, :], (BK // 32, 32, BN)), (BK, BN))
             lo = tl.dot(a, _deq_bf16(wb & 0xF, sl))
@@ -355,7 +387,7 @@ def dense_w2(h, W, Sc, out, sorted_ids, expert_ids, ntp, cfg, relu2_clamp=None):
     c = float(relu2_clamp) if relu2_clamp is not None else 1.0
     _sw2_dense_kernel[(expert_ids.numel(),)](
         h, W, Sc, out, sorted_ids, expert_ids, ntp, S, h.stride(0), out.stride(0), c, 1.0 / c,
-        K=K, N=N_OUT, BM=cfg["BM"], BK=cfg["BK"], RELU2=relu2_clamp is not None,
+        K=K, N=N_OUT, BM=cfg["BM"], BK=cfg["BK"], RELU2=relu2_clamp is not None, PACKED=is_packed(Sc),
         num_warps=cfg["num_warps"], num_stages=cfg["num_stages"])
 
 
@@ -380,7 +412,7 @@ def _libf():
         path = os.path.join(os.path.dirname(__file__), "sw2", "_fpf4_C.so" if FUSED_X4 else "_fpf_C.so")
         lib = ctypes.CDLL(path)
         vp, i, f = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
-        lib.fpf_launch.argtypes = [vp, i, i, vp, vp, vp, vp, vp, vp, vp, vp, i, i, f, i, vp, vp]
+        lib.fpf_launch.argtypes = [vp, i, i] + [vp] * 7 + [i, vp, i, i, f, i, vp, vp]
         lib.fpf_launch.restype = i
         lib.fpf_bm.restype = i
         _LIBF = lib
@@ -392,7 +424,7 @@ def _libf6():
     if _LIBF6 is None:
         lib = ctypes.CDLL(os.path.join(os.path.dirname(__file__), "sw2", "_fpf6_C.so"))
         vp, i, f = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
-        lib.fpf6_launch.argtypes = [i, vp, i, i, vp, vp, vp, vp, vp, vp, vp, i, vp, i, i, f, i, vp]
+        lib.fpf6_launch.argtypes = [i, vp, i, i] + [vp] * 7 + [i, i, vp, i, i, f, i, vp]
         lib.fpf6_launch.restype = i
         lib.fpf6_bm.restype = i
         assert lib.fpf6_bm() == _libf().fpf_bm()
@@ -406,7 +438,7 @@ def _libf7():
         lib = ctypes.CDLL(os.path.join(os.path.dirname(__file__), "sw2", "_fpf7_C.so"))
         vp, i, f = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
         lib.fpf7_xprep.argtypes = [vp, i, i, i, vp, vp, vp, vp, i, vp]
-        lib.fpf7_launch.argtypes = [i, vp, vp, vp, i] + [vp] * 7 + [i, i, vp, vp, i, i, f, i, i, i, vp, i, vp]
+        lib.fpf7_launch.argtypes = [i, vp, vp, vp, i] + [vp] * 7 + [i, i, i, vp, vp, i, i, f, i, i, i, vp, i, vp]
         lib.fpf7_scratch_bytes.argtypes = [i]
         lib.fpf7_scratch_bytes.restype = ctypes.c_longlong
         assert lib.fpf7_bm() == FUSED_V7_BM
@@ -416,7 +448,7 @@ def _libf7():
 
 def v7_scale_max(S1: torch.Tensor, S2: torch.Tensor) -> tuple[int, int] | None:
     """Largest E8M0 byte of W13 and of W2 (load time: reads the GPU), None when v7 cannot run the layer."""
-    m1, m2 = (int(s.view(torch.uint8).max()) for s in (S1, S2))
+    m1, m2 = (int(s.view(torch.uint8).max()) for s in (S1, unpack_scales(S2)))
     if not (16 <= m1 <= 127 and 16 <= m2 <= 127):
         logger.warning("SW2_FUSED_V7: scale bytes up to %d / %d in this layer, not used", m1, m2)
         return None
@@ -442,7 +474,7 @@ def fused_moe_prefill_v7(
                         out.stride(0), stream)
     rc = rc or lib.fpf7_launch(
         variant, xq, xs, rs, topk, sorted_ids.data_ptr(), expert_ids.data_ptr(), ntp.data_ptr(), W1.data_ptr(),
-        S1.data_ptr(), W2.data_ptr(), S2.data_ptr(), *scale_max, topk_weights.data_ptr(), dst.data_ptr(), dst.stride(0),
+        S1.data_ptr(), W2.data_ptr(), S2.data_ptr(), is_packed(S2), *scale_max, topk_weights.data_ptr(), dst.data_ptr(), dst.stride(0),
         M * topk, float(relu2_clamp), expert_ids.numel(), *pf, _v7_scratch[x.device].data_ptr(), nsm, stream)
     if rc != 0:
         raise RuntimeError(f"fpf7 failed: {rc}")
@@ -461,14 +493,14 @@ def fused_moe_prefill(x, topk, W1, S1, W2, S2, out, sorted_ids, expert_ids, ntp,
         pf = FUSED_V6_PF if x.size(0) <= FUSED_V6_PF_MAX_M else 0
         rc = _libf6().fpf6_launch(
             FUSED_V6_VARIANT | (pf << 8) | ((1 << 16) if FUSED_V6_CPA and x.size(0) >= FUSED_V6_CPA_MIN_M else 0), x.data_ptr(), x.stride(0), topk, sorted_ids.data_ptr(), expert_ids.data_ptr(),
-            ntp.data_ptr(), W1.data_ptr(), S1.data_ptr(), W2.data_ptr(), S2.data_ptr(), W2.shape[0], out.data_ptr(),
+            ntp.data_ptr(), W1.data_ptr(), S1.data_ptr(), W2.data_ptr(), S2.data_ptr(), is_packed(S2), W2.shape[0], out.data_ptr(),
             out.stride(0), S, float(relu2_clamp), expert_ids.numel(), torch.cuda.current_stream(x.device).cuda_stream)
         if rc != 0:
             raise RuntimeError(f"fpf6_launch failed: {rc}")
         return
     rc = _libf().fpf_launch(
         x.data_ptr(), x.stride(0), topk, sorted_ids.data_ptr(), expert_ids.data_ptr(), ntp.data_ptr(),
-        W1.data_ptr(), S1.data_ptr(), W2.data_ptr(), S2.data_ptr(), out.data_ptr(), out.stride(0), S,
+        W1.data_ptr(), S1.data_ptr(), W2.data_ptr(), S2.data_ptr(), is_packed(S2), out.data_ptr(), out.stride(0), S,
         float(relu2_clamp), expert_ids.numel(), 0 if gu_dbg is None else gu_dbg.data_ptr(),
         torch.cuda.current_stream(x.device).cuda_stream)
     if rc != 0:
@@ -829,7 +861,7 @@ def sparse_w2_sum(h, W, Sc, topk_weights, topk_ids, output, sorted_ids, expert_i
     nblocks = min(S, expert_ids.numel())
     rc = lib.sw2_sparse_launch(h.data_ptr(), h.stride(0), sorted_ids.data_ptr(),
                                expert_ids.data_ptr(), ntp.data_ptr(), align_bs, W.data_ptr(),
-                               Sc.data_ptr(), P.data_ptr(), S, K, ksplit, nblocks, TEAMS,
+                               Sc.data_ptr(), is_packed(Sc), P.data_ptr(), S, K, ksplit, nblocks, TEAMS,
                                _stats.data_ptr() if _stats is not None else None, stream)
     if rc != 0:
         raise RuntimeError(f"sw2_sparse_launch failed: {rc}")

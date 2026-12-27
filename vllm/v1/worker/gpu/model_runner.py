@@ -1272,6 +1272,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         with self.draft_context():
                             self.speculator.capture()
                     if self.adaptive_verification is not None and not profile_only:
+                        # Growing the workspace would free the one the graphs use.
+                        lock_workspace()
                         self.profile_adaptive_verification()
                         # Release the profiling runs' activations, or the
                         # allocator cache is counted as graph memory below.

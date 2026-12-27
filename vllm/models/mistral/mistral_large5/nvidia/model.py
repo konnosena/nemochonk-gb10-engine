@@ -54,6 +54,7 @@ from vllm.model_executor.models.interfaces import (
     HasInnerState,
     IsHybrid,
     MixtureOfExperts,
+    SupportsEagle3,
     SupportsMambaPrefixCaching,
     SupportsPP,
 )
@@ -861,6 +862,10 @@ class MistralLarge5Model(nn.Module):
             )
             self.tap_mixer_inputs(self.mtp_tap_blocks)
 
+        # Blocks whose normed mixer input forward() also returns, in order; the
+        # final readout follows them. None: forward() returns the readout alone.
+        self.aux_readout_blocks: tuple[int, ...] | None = None
+
         self.make_empty_intermediate_tensors = (
             _make_empty_wide_residual_intermediate_tensors_factory(
                 config.hidden_size,
@@ -892,7 +897,7 @@ class MistralLarge5Model(nn.Module):
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
@@ -921,8 +926,11 @@ class MistralLarge5Model(nn.Module):
             return gather(block_input[0][0])
 
         block_input = None
+        aux_readouts: list[torch.Tensor] = []
         for idx in range(self.start_layer, self.end_layer):
             layer = self.layers[idx]
+            if self.aux_readout_blocks is not None and idx in self.aux_readout_blocks:
+                aux_readouts.append(self.tapped_mixer_input(idx, block_input))
             if self.mtp_taps is not None and idx in self.mtp_tap_blocks:
                 tap = self.tapped_mixer_input(idx, block_input)
                 if _MTP_TAPS_FUSED and tap.dim() == 2 and tap.stride(1) == 1:
@@ -943,8 +951,11 @@ class MistralLarge5Model(nn.Module):
         if block_input is not None:
             output = block_input[0][0]
             assert output is not None
-            return output
-        return self.wide_residual_readout.read_normed(residual_streams, self.norm)
+        else:
+            output = self.wide_residual_readout.read_normed(residual_streams, self.norm)
+        if self.aux_readout_blocks is not None:
+            return output, [*aux_readouts, output]
+        return output
 
 
 class MistralLarge5HybridState(HasInnerState, IsHybrid, SupportsMambaPrefixCaching):
@@ -1197,6 +1208,7 @@ def _dump_head_in(h: torch.Tensor) -> None:
 class MistralLarge5ForCausalLM(
     nn.Module,
     MistralLarge5HybridState,
+    SupportsEagle3,
     SupportsPP,
     MixtureOfExperts,
 ):
@@ -1323,6 +1335,30 @@ class MistralLarge5ForCausalLM(
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors:
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        """Also return the normed mixer input of each sublayer `layer - 1`.
+
+        A drafter's `target_layer_ids` index the sublayers of
+        `hybrid_layer_pattern` and must end with its length, the final readout.
+        """
+        pattern = self.config.hybrid_layer_pattern
+        blocks = blocks_of_sublayers(pattern)
+        *sublayers, last = (layer - 1 for layer in layers)
+        if last != len(pattern) or not all(
+            0 < a < b for a, b in zip(sublayers, [*sublayers[1:], last])
+        ):
+            raise ValueError(
+                f"target_layer_ids {[layer - 1 for layer in layers]} must be "
+                f"ascending and end with {len(pattern)}, the final readout"
+            )
+        for sublayer in sublayers:
+            if blocks[sublayer] == blocks[sublayer - 1]:
+                raise ValueError(f"target sublayer {sublayer} is not a mixer")
+        if self.model.sp_residual is not None or get_pp_group().world_size > 1:
+            raise ValueError("Target readouts need one GPU")
+        self.model.aux_readout_blocks = tuple(blocks[s] for s in sublayers)
+        self.model.tap_mixer_inputs(self.model.aux_readout_blocks)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         if _DUMP_HEAD_IN:

@@ -23,6 +23,7 @@ SPEC = re.compile(r"MTP|FC3TAP|DRAFT|SPEC_SKIP")
 def serve_env(script: str, drafter: str | None) -> dict[str, str]:
     """The engine flags of scripts/serve_gb10.sh, those for speculation with make_tiny.py's files in `drafter`."""
     env = {}
+    script = re.sub(r'^elif \[ "\$SPEC" = "dflash2" \].*?^(?=else|fi)', "", script, flags=re.M | re.S)  # another drafter
     for name, value in re.findall(r'-e ((?:SPARSE_W2|SW2|VLLM|NEMO|PYTORCH)\w*)=("[^"]*"|[^\s)]+)', script):
         if name == "NEMO_SCHED_FILE" or SPEC.search(name) and not drafter:
             continue

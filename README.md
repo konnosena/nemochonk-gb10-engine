@@ -16,9 +16,9 @@ A modified vLLM engine for serving **NemoChonk-Nano-95B-A7B-Preview** to several
 
 - **Multi-user serving.** A scheduler that keeps decoding running while long prompts are prefilled in
   chunks, batch-aware pruning of routed experts during decode, up to 64 concurrent sequences, 256K context.
-- **Prefill kernels for GB10 (sm_121a).** Fused routed-expert MLP (MXFP8 activations x MXFP4 weights on
-  block-scaled tensor-core MMA), a chunked Gated DeltaProduct prefill that does not expand the Householder
-  steps in memory, a fused sparse-attention indexer with in-kernel top-k, MXFP8 / NVFP4 copies of the INT4
+- **Prefill kernels for GB10 (sm_121a).** Fused routed-expert MLP (MXFP8 or NVFP4 activations x MXFP4
+  weights on block-scaled tensor-core MMA), a chunked Gated DeltaProduct prefill that does not expand the
+  Householder steps in memory, a fused sparse-attention indexer with in-kernel top-k, MXFP8 / NVFP4 copies of the INT4
   trunk for large batches, and GEMM tilings measured on GB10.
 - **Speculative decoding.** The model's MTP layer drafts tokens with a 32K reduced draft vocabulary. The draft
   length follows the batch size: 2 tokens for one running request, 1 token for 2 to 12, none from 13 up. Where
@@ -34,23 +34,24 @@ One GB10, configuration of `scripts/serve_gb10.sh`, idle server before each meas
 
 | Prompt length | Prefill speed | Time to first token |
 |---|---:|---:|
-| 8K | **8,190 tok/s** | 1.11 s |
-| 32K | **8,100 tok/s** | 3.83 s |
-| 128K | **8,000 tok/s** | 15.17 s |
+| 8K | **10,860 tok/s** | 0.71 s |
+| 32K | **12,340 tok/s** | 2.49 s |
+| 128K | **11,720 tok/s** | 10.49 s |
 
-Speed is prompt tokens divided by time to first token. The prompts were 9,100, 31,015 and 121,342 tokens long.
+Speed is prompt tokens divided by time to first token. The prompts were 7,716, 30,756 and 122,916 tokens
+long; each row is the mean of two requests.
 
 **Decode** (all users combined, 1,024 tokens per request, temperature 1.0)
 
 | Concurrent users | Decode speed |
 |---:|---:|
-| 1 | **88 tok/s** |
-| 8 | **321-324 tok/s** |
-| 16 | **397 tok/s** |
-| 32 | **561 tok/s** |
+| 1 | **87 tok/s** |
+| 8 | **303 tok/s** |
+| 16 | **396 tok/s** |
+| 32 | **560 tok/s** |
 
-The 1-user row was measured with the published drafter. The 8- and 16-user rows come from the same
-configuration with an earlier checkpoint of the drafter; at 32 users no tokens are drafted.
+Measured with the published drafter; at 32 users no tokens are drafted. When one user has a file from the prompt
+written out again with small changes, copied tokens raise the speed from about 120 to 210-220 tok/s.
 `scripts/bench_gb10.py` runs a similar measurement against your own server.
 
 ## Accuracy and approximations
@@ -65,7 +66,8 @@ configuration with an earlier checkpoint of the drafter; at 32 users no tokens a
   so their weights are not read at all. Each token keeps at least eight experts. This is an approximation.
   Start with `MOE_PRUNE=0` to use the exact top-10 routing; decoding is then slower.
 - **Measured effect.** In our measurements on Japanese and English text, the combined change in NLL stays
-  within about +0.5%.
+  within about +0.5%. Against the prefill kernels before them, the present ones change the prompt NLL by -0.3% on
+  4K-token texts (English, Japanese, code) and by at most 0.1% on 32K-token texts (English, code).
 - The drafter only proposes tokens. Every token is verified by the full model.
 
 ## Usage

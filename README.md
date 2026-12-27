@@ -34,9 +34,9 @@ One GB10, configuration of `scripts/serve_gb10.sh`, idle server before each meas
 
 | Prompt length | Prefill speed | Time to first token |
 |---|---:|---:|
-| 8K | **10,860 tok/s** | 0.71 s |
-| 32K | **12,340 tok/s** | 2.49 s |
-| 128K | **11,720 tok/s** | 10.49 s |
+| 8K | **11,230 tok/s** | 0.69 s |
+| 32K | **12,650 tok/s** | 2.43 s |
+| 128K | **11,880 tok/s** | 10.35 s |
 
 Speed is prompt tokens divided by time to first token. The prompts were 7,716, 30,756 and 122,916 tokens
 long; each row is the mean of two requests.
@@ -45,10 +45,10 @@ long; each row is the mean of two requests.
 
 | Concurrent users | Decode speed |
 |---:|---:|
-| 1 | **87 tok/s** |
-| 8 | **303 tok/s** |
+| 1 | **91 tok/s** |
+| 8 | **307 tok/s** |
 | 16 | **396 tok/s** |
-| 32 | **560 tok/s** |
+| 32 | **559 tok/s** |
 
 Measured with the published drafter; at 32 users no tokens are drafted. When one user has a file from the prompt
 written out again with small changes, copied tokens raise the speed from about 120 to 210-220 tok/s.
@@ -61,13 +61,17 @@ written out again with small changes, copied tokens raise the speed from about 1
   activations, and MXFP8 for the attention and latent projections. Prefill chunks of 256 tokens or more use
   MXFP8 or NVFP4 (W4A4) copies of some trunk layers, and long prefill steps run the routed experts with NVFP4
   activations.
+- **Output head.** With `head_moment.safetensors` in `DRAFTER_DIR`, steps with up to 16 output rows compute the full
+  logits only for tokens that sampling can still choose (greedy, or within `min_p` of the top token). The others are
+  left out by a statistical bound on a part of the columns. Requests with logprobs, penalties, a logit bias or no
+  `min_p` use all columns. Without the file, the engine uses its previous INT4 head.
 - **Routed-expert pruning during decode.** In decode batches of up to 64 tokens, each token may skip up to two
   of its ten routed experts: the lowest-weighted ones among the experts that no other token in the batch uses,
   so their weights are not read at all. Each token keeps at least eight experts. This is an approximation.
   Start with `MOE_PRUNE=0` to use the exact top-10 routing; decoding is then slower.
 - **Measured effect.** In our measurements on Japanese and English text, the combined change in NLL stays
-  within about +0.5%. Against the prefill kernels before them, the present ones change the prompt NLL by -0.3% on
-  4K-token texts (English, Japanese, code) and by at most 0.1% on 32K-token texts (English, code).
+  within about +0.5%. Against the prefill kernels before them, the present ones change the prompt NLL by -0.9% on
+  4K-token texts (English, Japanese, code) and by -0.4% on 32K-token texts (English, code).
 - The drafter only proposes tokens. Every token is verified by the full model.
 
 ## Usage
@@ -94,6 +98,9 @@ hf download mistralai/NemoChonk-Nano-95B-A7B-Preview \
 hf download konnosena/nemochonk-nano-ja-mtp-drafter \
   --local-dir ~/models/nemochonk-nano-ja-mtp-drafter
 ```
+
+This includes `head_moment.safetensors`, statistics of the model's hidden states for a faster output head. Download the
+repository again if your copy does not have it, or make the file with `scripts/make_head_moment.py`.
 
 ### 4. Install (once)
 

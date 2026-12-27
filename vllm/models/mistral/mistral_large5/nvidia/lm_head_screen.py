@@ -25,9 +25,8 @@ RESIDUAL = 64
 SIGMAS = 4.0
 # half panels (256 columns) at which the stages end, by number of rows
 STAGES = {4: (1, 2, 4, 12), 16: (3, 5, 12)}
-MAX_ROWS = 16
 # more rows than this take one read of all columns
-MAX_SCREENED = 32
+MAX_ROWS = 16
 # for drafts: verification drops a token that the target finds this far below its top anyway (min_p 0.005 at T = 1)
 DRAFT_CUT = 6.0
 
@@ -172,20 +171,17 @@ class RotatedHead:
         """The logits of `full` for all tokens within cut[r] of the top of row r, -inf for (most) others.
 
         allow: int32 bitmasks [masks, vocab / 32]; row r may only use the tokens of mask allow_row[r] (-1: all)."""
-        n = len(hidden)
-        if n > MAX_SCREENED:
+        rows = len(hidden)
+        if rows > MAX_ROWS:
             return self.full(hidden, allow, allow_row)
-        out = torch.empty(n, self.vocab, device=hidden.device)
-        i, f = ctypes.c_int, ctypes.c_float
-        for s in range(0, n, MAX_ROWS):
-            rows = hidden[s : s + MAX_ROWS].bfloat16()
-            m = len(rows)
-            key = next(k for k in STAGES if m <= k)
-            ends = STAGES[key]
-            rc = _lib().lmh_screen_launch(
-                *self._weights(), rows.data_ptr(), self.tiles.data_ptr(), self.stat[key].data_ptr(),
-                (i * len(ends))(*ends), len(ends), self.lists.data_ptr(), self.state.data_ptr(),
-                *_masks(allow, allow_row, s, m), (f * m)(*cut[s : s + m]), out[s:].data_ptr(), self.vocab, m,
-                torch.cuda.current_stream(hidden.device).cuda_stream)
-            assert rc == 0, rc
+        out = torch.empty(rows, self.vocab, device=hidden.device)
+        hidden = hidden.bfloat16()
+        key = next(k for k in STAGES if rows <= k)
+        ends = STAGES[key]
+        rc = _lib().lmh_screen_launch(
+            *self._weights(), hidden.data_ptr(), self.tiles.data_ptr(), self.stat[key].data_ptr(),
+            (ctypes.c_int * len(ends))(*ends), len(ends), self.lists.data_ptr(), self.state.data_ptr(),
+            *_masks(allow, allow_row, 0, rows), (ctypes.c_float * rows)(*cut), out.data_ptr(), self.vocab, rows,
+            torch.cuda.current_stream(hidden.device).cuda_stream)
+        assert rc == 0, rc
         return out

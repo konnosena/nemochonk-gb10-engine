@@ -279,6 +279,22 @@ struct EpiPlain : EpiBase {  // BF16 rows
   }
 };
 
+struct EpiS8 : EpiBase {  // INT8 rows in the first part of BF16 ones
+  __nv_bfloat16* out;
+  long long ldo;
+  int rows, N;
+  __device__ __forceinline__ void operator()(SmemGemm& sm, State&, int row0, int n0) const {
+    const Slice s = slice();
+#pragma unroll 1
+    for (int i = 0; i < NR; ++i) {
+      const int r = s.r0 + i, R = row0 + r;
+      float y[8];
+      unpack8(y, *reinterpret_cast<const uint4*>(&sm.e[r][s.c0]));
+      store_s8(reinterpret_cast<uint8_t*>(out + R * ldo), N, n0 + s.c0, y, R < rows);
+    }
+  }
+};
+
 struct EpiFp32 : EpiBase {  // the accumulators
   static constexpr bool FP32 = true;
   float* out;

@@ -16,9 +16,7 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd "$HERE/.." && pwd)
 NVCC=${NVCC:-/usr/local/cuda/bin/nvcc}
 OUT_ROOT=${OUT_ROOT:-$REPO/vllm/models/mistral/mistral_large5/nvidia}
-# SM_ARCHS="121a 120a" also builds for sm_120 cards (development on a PC GPU)
-ARCH=()
-for a in ${SM_ARCHS:-121a}; do ARCH+=(-gencode "arch=compute_$a,code=sm_$a"); done
+ARCH=${ARCH:-121a}
 FLAGS=(-O3 -std=c++17 -shared -Xcompiler -fPIC -lineinfo)
 
 command -v "$NVCC" >/dev/null || { echo "nvcc not found at $NVCC (set NVCC=...)"; exit 1; }
@@ -51,7 +49,7 @@ for t in "${TARGETS[@]}"; do
   mkdir -p "$out"
   echo "[$name] $src -> $out/$lib"
   # shellcheck disable=SC2086
-  nice -n 10 "$NVCC" "${FLAGS[@]}" "${ARCH[@]}" $extra -o "$out/$lib.tmp" "$HERE/$src"
+  nice -n 10 "$NVCC" "${FLAGS[@]}" -gencode "arch=compute_$ARCH,code=sm_$ARCH" $extra -o "$out/$lib.tmp" "$HERE/$src"
   mv -f "$out/$lib.tmp" "$out/$lib"
   built=$((built + 1))
 done

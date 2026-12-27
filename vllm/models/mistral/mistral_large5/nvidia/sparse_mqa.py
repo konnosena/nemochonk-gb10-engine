@@ -45,6 +45,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
+from vllm.models.mistral.mistral_large5.nvidia import sparse_mqa_union
 from vllm.models.mistral.mistral_large5.nvidia.indexer import MistralLarge5Indexer
 from vllm.models.mistral.mistral_large5.nvidia.sp_residual import call_row_parallel
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_fp8_cache import (
@@ -629,6 +630,24 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
                     _SMQA_PREFILL_BN, _SMQA_PREFILL_STAGES,
                 )
             prefill = None
+            nd = attn_metadata.num_fp8_tokens
+            if sparse_mqa_union.supports(query[nd:], rows):
+                sparse_mqa_union.prefill(
+                    query[nd:],
+                    rows,
+                    topk_indices[nd:],
+                    attn_metadata.token_to_req[nd:num_tokens],
+                    attn_metadata.block_table,
+                    page_size,
+                    block_stride_rows,
+                    self.scale,
+                    output[nd:],
+                    *current_workspace_manager().get_simultaneous(self.workspace_spec),
+                )
+                if nd == 0:
+                    return output
+                num_tokens, direct = nd, False
+                query, topk_indices = query[:nd], topk_indices[:nd]
         global_indices, valid_counts = triton_convert_req_index_to_global_index(
             attn_metadata.token_to_req[:num_tokens],
             attn_metadata.block_table,
@@ -648,7 +667,6 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         kv = rows.unsqueeze(1)
         indices = global_indices.unsqueeze(1)
         if direct:
-            nd = attn_metadata.num_fp8_tokens
             if nd:
                 self.kernel(query[:nd], kv, indices[:nd], self.scale, None, valid_counts[:nd], output[:nd])
             pf = slice(nd, num_tokens)
@@ -660,7 +678,7 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         if prefill is None:
             # The kernel pads small head counts itself and splits the top-k of
             # small batches across CTAs.
-            self.kernel(query, kv, indices, self.scale, None, valid_counts, output)
+            self.kernel(query, kv, indices, self.scale, None, valid_counts, output[:num_tokens])
             return output
         fp8 = slice(attn_metadata.num_fp8_tokens)
         if fp8.stop:

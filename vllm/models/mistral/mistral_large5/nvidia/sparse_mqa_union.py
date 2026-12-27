@@ -17,7 +17,6 @@ from vllm.models.mistral.mistral_large5.nvidia import trunk_fused
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_fp8_cache import FP8_ROW_BYTES
 from vllm.triton_utils import LOG2E
 
-UNION = os.environ.get("VLLM_ML5_SMQA_UNION", "0") == "1"
 _MIN_TOKENS = int(os.environ.get("VLLM_ML5_SMQA_UNION_MIN_TOKENS", "512"))
 _HEADS, _HEAD_DIM = 16, 256
 _LIB = None
@@ -42,7 +41,7 @@ def _lib():
 
 def supports(query: torch.Tensor, rows: torch.Tensor) -> bool:
     return (
-        UNION
+        trunk_fused.SMQA_UNION
         and query.shape[0] >= min_tokens()
         and query.shape[1:] == (_HEADS, _HEAD_DIM)
         and rows.stride(0) == FP8_ROW_BYTES

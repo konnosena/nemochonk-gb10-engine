@@ -43,6 +43,7 @@ UP_W2 = os.environ.get("VLLM_ML5_UP_W2_FUSE", "0") == "1"
 DECAY_BETA = os.environ.get("VLLM_ML5_DECAY_BETA_FP4", "0") == "1"
 ROUTER = os.environ.get("VLLM_ML5_ROUTER_MX8", "0") == "1"
 S8 = os.environ.get("VLLM_ML5_WIDE_S8", "0") == "1"  # wide_hq.py
+SMQA_UNION = os.environ.get("VLLM_ML5_SMQA_UNION", "0") == "1"  # sparse_mqa_union.py
 MIN_TOKENS = int(os.environ.get("VLLM_ML5_TRUNK_MX8_MIN_TOKENS", "1024"))  # of all prefill twins, see set_min_tokens
 _NORM_EPS = 1e-6
 _LIB = None
@@ -52,7 +53,7 @@ def set_min_tokens(compilation_config) -> None:
     """With one of the flags on, start all prefill twins above the widest CUDA graph of the engine. One bound for all of
     them, so that who writes pre-quantized rows or INT8 streams and who reads them go on making the same choice."""
     global MIN_TOKENS
-    if not (GDP_IN or W1 or UP_W2 or DECAY_BETA or ROUTER or S8):
+    if not (GDP_IN or W1 or UP_W2 or DECAY_BETA or ROUTER or S8 or SMQA_UNION):
         return
     widest = compilation_config.max_cudagraph_capture_size or 0
     MIN_TOKENS = max(MIN_TOKENS, widest + 1)

@@ -58,7 +58,7 @@ static_assert(sizeof(Misc) <= MISC, "Misc");
 // one warp per token: lanes 0..23 own one 32-value group; every lane clears 3 x 16 B of the output row
 __global__ void xprep_kernel(const __nv_bfloat16* __restrict__ x, int ldx, int M, uint8_t* __restrict__ xq,
                              uint8_t* __restrict__ xs, float* __restrict__ rs, __nv_bfloat16* __restrict__ zero,
-                             int ldz, int terms) {
+                             int ldz, int terms, int search) {
   const int tok = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (tok >= M) return;
   const uint64_t pol = evict_last();
@@ -112,11 +112,11 @@ __global__ void xprep_kernel(const __nv_bfloat16* __restrict__ x, int ldx, int M
           const float ist = a < 2.f ? 2.f : (a < 4.f ? 1.f : 0.5f);
           return rintf(a * ist) * st * s;
         };
-        // scale: amax / 6; with a single term the best of the ue4m3 codes from about amax / 12 to amax / 5
+        // scale: amax / 6; with search, for the first term, the best ue4m3 code from about amax / 12 to amax / 5
         const int c0 = static_cast<int>(ue4m3_code(gm * (1.f / 6.f)));
         int best = c0;
         float be = 3.4e38f;
-        for (int c = max(c0 - 8, 8); terms == 1 && c <= min(c0 + 2, 126); ++c) {
+        for (int c = max(c0 - 8, 8); search && term == 0 && c <= min(c0 + 2, 126); ++c) {
           const float s = ue4m3_val(c), is = rcp(s);
           float err = 0.f;
 #pragma unroll
@@ -491,14 +491,14 @@ int fpf7_bm() { return BM; }  // slots per align block
 long long fpf7_scratch_bytes(int nslots) { return lock_bytes(nslots) + static_cast<size_t>(nslots) * sizeof(HMem); }
 
 // x [M, 768] BF16 -> xq [M, terms, 384], xs [M, terms, 48], rs [M] fp32; zero: optional [M, 768] BF16 buffer to
-// clear (the target of the atomics)
-int fpf7_xprep(const void* x, int ldx, int M, int terms, void* xq, void* xs, void* rs, void* zero, int ldz,
+// clear (the target of the atomics); search: least squared error for the first term, for rows that use only that one
+int fpf7_xprep(const void* x, int ldx, int M, int terms, int search, void* xq, void* xs, void* rs, void* zero, int ldz,
                void* stream) {
   if (M <= 0) return 0;
   if (ldx % 8 != 0 || ldz % 8 != 0) return 1;
   xprep_kernel<<<(M + 3) / 4, 128, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const __nv_bfloat16*>(x), ldx, M, static_cast<uint8_t*>(xq), static_cast<uint8_t*>(xs),
-      static_cast<float*>(rs), static_cast<__nv_bfloat16*>(zero), ldz, terms);
+      static_cast<float*>(rs), static_cast<__nv_bfloat16*>(zero), ldz, terms, search);
   return cudaGetLastError() == cudaSuccess ? 0 : 4;
 }
 

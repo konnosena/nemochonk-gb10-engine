@@ -1287,7 +1287,7 @@ class HummingIndexedExperts(HummingExpertsBase):
             return False
         W, Sc = self._sw2
         v7 = M >= _sw2.FUSED_V7_MIN_M and self._fpf7_scales is not None
-        bm = _sw2.FUSED_V7_BM if v7 else _sw2.fused_bm()
+        bm = _sw2.v7_bm(M) if v7 else _sw2.fused_bm()
         sid, eid, ntp = moe_align_block_size(
             topk_ids, bm, self.global_num_experts, None, ignore_invalid_experts=True,
         )
@@ -1299,7 +1299,7 @@ class HummingIndexedExperts(HummingExpertsBase):
         if v7:
             _sw2.fused_moe_prefill_v7(
                 x, topk_weights, w1, self.quant_config.w1_scale, W, Sc, self._fpf7_scales, down,
-                gu[n_down:], output, sid, eid, ntp, limit,
+                gu[n_down:], output, sid, eid, ntp, limit, bm=bm,
             )
             if _sw2.FUSED_V7_VARIANT & 1:
                 return True

@@ -9,7 +9,7 @@
 # Each library is written to a temporary file and renamed, so a running server keeps its mapped copy.
 #
 #   csrc_gb10/build.sh            # all kernels
-#   csrc_gb10/build.sh fidx       # only the named ones (sw2 sw2p fpf fpf6 fpf7 fidx wyp wyr wyf tpf)
+#   csrc_gb10/build.sh fidx       # only the named ones (sw2 sw2p fpf fpf6 fpf7 fpf7w fpf7wd fidx wyp wyr wyf tpf)
 #   NVCC=/path/to/nvcc OUT_ROOT=/elsewhere csrc_gb10/build.sh
 #   ARCH=120a csrc_gb10/build.sh fpf6 fpf7   # for a desktop GPU of the same generation (kernel tests)
 set -euo pipefail
@@ -34,6 +34,8 @@ TARGETS=(
   "fpf:sw2/fpf_kernels.cu:sw2:_fpf_C.so:"
   "fpf6:sw2/fpf6_kernels.cu:sw2:_fpf6_C.so:"
   "fpf7:sw2/fpf7_kernels.cu:sw2:_fpf7_C.so:"
+  "fpf7w:sw2/fpf7w_kernels.cu:sw2:_fpf7w_C.so:"
+  "fpf7wd:sw2/fpf7w_kernels.cu:sw2:_fpf7wd_C.so:-DFPF7_WATCHDOG"  # for the tests
   "fidx:fidx/fidx_kernels.cu:fidx:_fidx_C.so:"
   "wyp:wyp/wyp_kernels.cu:wyp:_wyp_C.so:"
   "wyr:wyp/wyr_kernels.cu:wyp:_wyr_C.so:"

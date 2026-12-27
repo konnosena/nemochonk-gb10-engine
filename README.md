@@ -16,12 +16,13 @@ A modified vLLM engine for serving **NemoChonk-Nano-95B-A7B-Preview** to several
 
 - **Multi-user serving.** A scheduler that keeps decoding running while long prompts are prefilled in
   chunks, batch-aware pruning of routed experts during decode, up to 64 concurrent sequences, 256K context.
-- **Prefill kernels for GB10 (sm_121a).** Fused routed-expert MLP (MXFP8 activations x MXFP4 weights on
-  block-scaled tensor-core MMA), a chunked Gated DeltaProduct prefill that does not expand the Householder
-  steps in memory, a fused sparse-attention indexer with in-kernel top-k, MXFP8 / NVFP4 copies of the INT4
+- **Prefill kernels for GB10 (sm_121a).** Fused routed-expert MLP (MXFP8 or NVFP4 activations x MXFP4
+  weights on block-scaled tensor-core MMA), a chunked Gated DeltaProduct prefill that does not expand the
+  Householder steps in memory, a fused sparse-attention indexer with in-kernel top-k, MXFP8 / NVFP4 copies of the INT4
   trunk for large batches, and GEMM tilings measured on GB10.
 - **Speculative decoding.** The model's MTP layer drafts tokens with a 32K reduced draft vocabulary. The draft
-  length follows the batch size: 2 tokens for one running request, 1 token for 2 to 12, none from 13 up.
+  length follows the batch size: 2 tokens for one running request, 1 token for 2 to 12, none from 13 up. Where
+  the output repeats the request's own prompt or output, copied tokens are verified instead (`SPEC=copy`, the default).
 - **Japanese drafter.** MTP drafter weights distilled on Japanese self-generated data, published at
   [`konnosena/nemochonk-nano-ja-mtp-drafter`](https://huggingface.co/konnosena/nemochonk-nano-ja-mtp-drafter).
 
@@ -33,23 +34,24 @@ One GB10, configuration of `scripts/serve_gb10.sh`, idle server before each meas
 
 | Prompt length | Prefill speed | Time to first token |
 |---|---:|---:|
-| 8K | **8,190 tok/s** | 1.11 s |
-| 32K | **8,100 tok/s** | 3.83 s |
-| 128K | **8,000 tok/s** | 15.17 s |
+| 8K | **10,860 tok/s** | 0.71 s |
+| 32K | **12,340 tok/s** | 2.49 s |
+| 128K | **11,720 tok/s** | 10.49 s |
 
-Speed is prompt tokens divided by time to first token. The prompts were 9,100, 31,015 and 121,342 tokens long.
+Speed is prompt tokens divided by time to first token. The prompts were 7,716, 30,756 and 122,916 tokens
+long; each row is the mean of two requests.
 
 **Decode** (all users combined, 1,024 tokens per request, temperature 1.0)
 
 | Concurrent users | Decode speed |
 |---:|---:|
-| 1 | **88 tok/s** |
-| 8 | **321-324 tok/s** |
-| 16 | **397 tok/s** |
-| 32 | **561 tok/s** |
+| 1 | **87 tok/s** |
+| 8 | **303 tok/s** |
+| 16 | **396 tok/s** |
+| 32 | **560 tok/s** |
 
-The 1-user row was measured with the published drafter. The 8- and 16-user rows come from the same
-configuration with an earlier checkpoint of the drafter; at 32 users no tokens are drafted.
+Measured with the published drafter; at 32 users no tokens are drafted. When one user has a file from the prompt
+written out again with small changes, copied tokens raise the speed from about 120 to 210-220 tok/s.
 `scripts/bench_gb10.py` runs a similar measurement against your own server.
 
 ## Accuracy and approximations
@@ -57,13 +59,15 @@ configuration with an earlier checkpoint of the drafter; at 32 users no tokens a
 - **Quantization.** Weights are quantized when the model loads: INT4 (group size 32) for the trunk linear
   layers, INT4 (group size 128) for the output head and the draft head, MXFP4 routed experts with MXFP8
   activations, and MXFP8 for the attention and latent projections. Prefill chunks of 256 tokens or more use
-  MXFP8 or NVFP4 (W4A4) copies of some trunk layers.
+  MXFP8 or NVFP4 (W4A4) copies of some trunk layers, and long prefill steps run the routed experts with NVFP4
+  activations.
 - **Routed-expert pruning during decode.** In decode batches of up to 64 tokens, each token may skip up to two
   of its ten routed experts: the lowest-weighted ones among the experts that no other token in the batch uses,
   so their weights are not read at all. Each token keeps at least eight experts. This is an approximation.
   Start with `MOE_PRUNE=0` to use the exact top-10 routing; decoding is then slower.
 - **Measured effect.** In our measurements on Japanese and English text, the combined change in NLL stays
-  within about +0.5%.
+  within about +0.5%. Against the prefill kernels before them, the present ones change the prompt NLL by -0.3% on
+  4K-token texts (English, Japanese, code) and by at most 0.1% on 32K-token texts (English, code).
 - The drafter only proposes tokens. Every token is verified by the full model.
 
 ## Usage
@@ -98,7 +102,8 @@ WORK_DIR=~/nemochonk-gb10 scripts/install_gb10.sh
 ```
 
 This pulls the container image, builds the GB10 kernels with the host's nvcc (`csrc_gb10/build.sh`), and
-installs this tree into a venv under `WORK_DIR` on top of the image's PyTorch.
+installs this tree into a venv under `WORK_DIR` on top of the image's PyTorch. After an update of this tree, run
+`csrc_gb10/build.sh` again; `serve_gb10.sh` does not start while a kernel library is missing.
 
 ### 5. Serve
 
@@ -127,9 +132,9 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 | `WORK_DIR` | `~/nemochonk-gb10` | venv, caches and logs |
 | `PORT` | `8080` | API port |
 | `HOST` | `127.0.0.1` | Bind address. `0.0.0.0` accepts clients from the network; the API has no authentication, so use it only on a trusted network. |
-| `SPEC` | `1` | `0` turns speculative decoding off (no drafter needed). `copy` keeps the MTP drafter and, where the output repeats the request's own prompt or output (code edits, quotes), verifies up to 31 copied tokens per step instead (15 with several requests); experimental. `dflash2` uses a DFlash2 block drafter instead of the MTP drafter; experimental, not yet measured on GB10. |
+| `SPEC` | `copy` | `copy` uses the MTP drafter and, where the output repeats the request's own prompt or output (code edits, quotes), verifies up to 31 copied tokens per step instead (15 with several requests). `1` uses the MTP drafter only. `0` turns speculative decoding off (no drafter needed). `dflash2` uses a DFlash2 block drafter instead of the MTP drafter; experimental, not yet measured on GB10. |
 | `DFLASH_DIR` | `~/models/NemoChonk-Nano-95B-A7B-DFlash2` | DFlash2 drafter (`config.json`, `model.safetensors`), for `SPEC=dflash2` |
-| `KV_BYTES` | 41666288693 (`SPEC=1`), 40592546869 (`SPEC=copy`), 43813772341 (`SPEC=0`) | KV cache size in bytes; set it empty for vLLM's automatic size |
+| `KV_BYTES` | 32212254720 (`SPEC=copy`, `dflash2`), 33285996544 (`SPEC=1`), 35433480192 (`SPEC=0`) | KV cache size in bytes; set it empty for vLLM's automatic size |
 | `MIN_P` | `0.005` | Default `min_p` for requests that do not set one (the model card recommends temperature 1.0, top_p 1.0, min_p 0.005). Empty = off |
 | `MOE_PRUNE` | `1` | `0` = exact top-10 expert routing |
 | `DETACH` | `0` | `1` = run in the background |

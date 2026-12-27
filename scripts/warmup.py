@@ -8,8 +8,8 @@ exit status is always 0. Steps, in order:
   1. wait until /v1/models answers (up to --timeout s; the model id comes from it unless --model is given);
   2. 16 short chat requests at once (max_tokens 8): the first mixed prefill + decode batches of a fresh process
      pay a one-time preparation cost of about 1 s each, which this moves off the first real users;
-  3. one ~10K-token chat request (max_tokens 8): the large-batch prefill paths take their first-use cost here
-     instead of on a user's first long prompt.
+  3. one ~33K-token chat request (max_tokens 8), which fills a whole step of 32K tokens: the large-batch prefill
+     paths take their first-use cost and get their memory here instead of on a user's first long prompt.
 Standard library only.
 """
 import argparse
@@ -24,7 +24,7 @@ ap.add_argument("--base", default="http://127.0.0.1:8080")
 ap.add_argument("--model", default="")
 ap.add_argument("--timeout", type=float, default=2400)
 ap.add_argument("--burst", type=int, default=16)
-ap.add_argument("--long-lines", type=int, default=650)   # ~15 tokens per line -> ~10K tokens
+ap.add_argument("--long-lines", type=int, default=2200)  # ~15 tokens per line -> ~33K tokens
 a = ap.parse_args()
 
 

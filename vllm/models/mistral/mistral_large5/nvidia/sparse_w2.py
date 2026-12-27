@@ -19,6 +19,7 @@ SPARSE_W2=1 (default off):
 """
 
 import ctypes
+import functools
 import json
 import os
 import threading
@@ -95,14 +96,18 @@ _LIBF6 = None
 # L2 to keep the activation scratch (evict_last). Bit 2 (+4): x in two NVFP4 terms; without it W13 is faster, but the
 # error on real activations is above v6's.
 # SW2_FUSED_V7_PF1 / _PF2: L2 prefetch distance in 64-neuron chunks for W13 / W2 (0 = off).
+# SW2_FUSED_V7_WIDE_MIN_M=n (0 = off): steps of at least n tokens run v7 with 128-slot blocks (sw2/_fpf7w_C.so), which
+# read W13 half as often; the second term of x then only covers the 32 slots with the largest weights of each block.
+# Needs bit 2 of the variant; bit 1 and the prefetch distances have no effect there. On GB10 slower at 16384 tokens,
+# faster from 20480 on.
 FUSED_V7 = os.environ.get("SW2_FUSED_V7", "0").lower() in ("1", "true")
 FUSED_V7_VARIANT = int(os.environ.get("SW2_FUSED_V7_VARIANT", "5") or 5)
 FUSED_V7_MIN_M = int(os.environ.get("SW2_FUSED_V7_MIN_M", "1200") or 1200)
 FUSED_V7_PF1 = int(os.environ.get("SW2_FUSED_V7_PF1", "0") or 0)
 FUSED_V7_PF2 = int(os.environ.get("SW2_FUSED_V7_PF2", "0") or 0)
-FUSED_V7_BM = 64
-_LIBF7 = None
-_v7_scratch: dict[torch.device, torch.Tensor] = {}
+FUSED_V7_WIDE_MIN_M = int(os.environ.get("SW2_FUSED_V7_WIDE_MIN_M", "0") or 0)
+_V7_LIBS = {64: "_fpf7_C.so", 128: "_fpf7w_C.so"}  # slots per align block
+_v7_scratch: dict[tuple[torch.device, int], torch.Tensor] = {}
 KSPLIT_ENV = os.environ.get("SW2_KSPLIT", "")  # e.g. "1:16,2:8,4:8,8:4,16:2,32:2,64:1"
 TEAMS = int(os.environ.get("SW2_TEAMS", "4"))
 ALIGN_BS = 8
@@ -432,18 +437,22 @@ def _libf6():
     return _LIBF6
 
 
-def _libf7():
-    global _LIBF7
-    if _LIBF7 is None:
-        lib = ctypes.CDLL(os.path.join(os.path.dirname(__file__), "sw2", "_fpf7_C.so"))
-        vp, i, f = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
-        lib.fpf7_xprep.argtypes = [vp, i, i, i, vp, vp, vp, vp, i, vp]
-        lib.fpf7_launch.argtypes = [i, vp, vp, vp, i] + [vp] * 7 + [i, i, i, vp, vp, i, i, f, i, i, i, vp, i, vp]
-        lib.fpf7_scratch_bytes.argtypes = [i]
-        lib.fpf7_scratch_bytes.restype = ctypes.c_longlong
-        assert lib.fpf7_bm() == FUSED_V7_BM
-        _LIBF7 = lib
-    return _LIBF7
+@functools.cache
+def _libf7(bm: int):
+    lib = ctypes.CDLL(os.path.join(os.path.dirname(__file__), "sw2", _V7_LIBS[bm]))
+    vp, i, f = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
+    if bm == 64:
+        lib.fpf7_xprep.argtypes = [vp, i, i, i, i, vp, vp, vp, vp, i, vp]
+    lib.fpf7_launch.argtypes = [i, vp, vp, vp, i] + [vp] * 7 + [i, i, i, vp, vp, i, i, f, i, i, i, vp, i, vp]
+    lib.fpf7_scratch_bytes.argtypes = [i]
+    lib.fpf7_scratch_bytes.restype = ctypes.c_longlong
+    assert lib.fpf7_bm() == bm
+    return lib
+
+
+def v7_bm(M: int) -> int:
+    """Align block size of the v7 kernel for a step of M tokens."""
+    return 128 if 0 < FUSED_V7_WIDE_MIN_M <= M and FUSED_V7_VARIANT & 4 else 64
 
 
 def v7_scale_max(S1: torch.Tensor, S2: torch.Tensor) -> tuple[int, int] | None:
@@ -457,25 +466,27 @@ def v7_scale_max(S1: torch.Tensor, S2: torch.Tensor) -> tuple[int, int] | None:
 
 def fused_moe_prefill_v7(
     x, topk_weights, W1, S1, W2, S2, scale_max, slots, work, out, sorted_ids, expert_ids, ntp, relu2_clamp,
-    variant=FUSED_V7_VARIANT, pf=(FUSED_V7_PF1, FUSED_V7_PF2),
+    variant=FUSED_V7_VARIANT, pf=(FUSED_V7_PF1, FUSED_V7_PF2), bm=64,
 ) -> None:
     """variant bit 0 = 0: slots[slot, :] = W2[e] relu2(W1[e] x[slot // topk]); 1: out[token, :] = the weighted sum
-    of its slots. work: BF16 scratch of at least [M, 434]; scale_max: v7_scale_max of the layer."""
+    of its slots. work: BF16 scratch of at least [M, 434]; scale_max: v7_scale_max of the layer; bm: the size of the
+    align blocks (v7_bm)."""
     M, topk = topk_weights.shape
-    lib, stream = _libf7(), torch.cuda.current_stream(x.device).cuda_stream
+    lib, stream = _libf7(bm), torch.cuda.current_stream(x.device).cuda_stream
     nsm = torch.cuda.get_device_properties(x.device).multi_processor_count
-    if x.device not in _v7_scratch:
-        _v7_scratch[x.device] = torch.zeros(lib.fpf7_scratch_bytes(nsm), dtype=torch.uint8, device=x.device)
+    if (x.device, bm) not in _v7_scratch:
+        _v7_scratch[x.device, bm] = torch.zeros(lib.fpf7_scratch_bytes(nsm), dtype=torch.uint8, device=x.device)
     xq = work.data_ptr()
     terms = 2 if variant & 4 else 1
     xs, rs = xq + 384 * M * terms, xq + 432 * M * terms
     dst = out if variant & 1 else slots
-    rc = lib.fpf7_xprep(x.data_ptr(), x.stride(0), M, terms, xq, xs, rs, out.data_ptr() if variant & 1 else None,
-                        out.stride(0), stream)
+    rc = _libf7(64).fpf7_xprep(x.data_ptr(), x.stride(0), M, terms, terms == 1 or bm == 128, xq, xs, rs,
+                               out.data_ptr() if variant & 1 else None, out.stride(0), stream)
     rc = rc or lib.fpf7_launch(
         variant, xq, xs, rs, topk, sorted_ids.data_ptr(), expert_ids.data_ptr(), ntp.data_ptr(), W1.data_ptr(),
-        S1.data_ptr(), W2.data_ptr(), S2.data_ptr(), is_packed(S2), *scale_max, topk_weights.data_ptr(), dst.data_ptr(), dst.stride(0),
-        M * topk, float(relu2_clamp), expert_ids.numel(), *pf, _v7_scratch[x.device].data_ptr(), nsm, stream)
+        S1.data_ptr(), W2.data_ptr(), S2.data_ptr(), is_packed(S2), *scale_max, topk_weights.data_ptr(),
+        dst.data_ptr(), dst.stride(0), M * topk, float(relu2_clamp), expert_ids.numel(), *pf,
+        _v7_scratch[x.device, bm].data_ptr(), nsm, stream)
     if rc != 0:
         raise RuntimeError(f"fpf7 failed: {rc}")
 

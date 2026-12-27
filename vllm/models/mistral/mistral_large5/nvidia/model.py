@@ -422,6 +422,10 @@ class MistralLarge5DecoderLayer(nn.Module):
         self.next_wide_reads: Callable[[], tuple[WideRead, ...]] | None = None
         # Large calls find / leave the residual streams in wide_hq's INT8 format.
         self.s8_in = self.s8_out = False
+        # wide_hq.wide_reads_hq: the pass after the mixer takes the premix; what the block's last pass leaves one for.
+        self.premix_in = False
+        self.next_pass: tuple[WideResidualConnection, WideResidualConnection] | None = None
+        self.s8_mixer_update = False
         # MistralLarge5Model.tap_mixer_inputs: forward() of the model reads the normed mixer input too.
         self.mixer_input_tapped = False
         for module in self.modules():
@@ -616,7 +620,7 @@ class MistralLarge5DecoderLayer(nn.Module):
             if defer:
                 _, (ffn_result,) = _hq.wide_reads_hq(
                     residual_streams, (ffn_read,), connection, update, None, store_streams=False,
-                    s8_in=self.s8_in,
+                    s8_in=self.s8_in, premix_in=self.premix_in, s8_updates=(self.s8_mixer_update, False),
                 )
                 pending = (connection, update)
             else:
@@ -738,6 +742,15 @@ class MistralLarge5DecoderLayer(nn.Module):
                 pending=pending,
                 s8_in=self.s8_in,
                 s8_out=self.s8_out,
+                next_pass=self.next_pass,
+                s8_updates=(
+                    self.s8_mixer_update
+                    if self.mlp is None
+                    else isinstance(self.mlp, MistralLatentMoE)
+                    and self.mlp.s8_update
+                    and trunk_fused.fuses_outputs(self.mlp),
+                    pending is not None and self.s8_mixer_update,
+                ),
             )
         return connection.write_and_read(
             residual_streams,
@@ -838,6 +851,10 @@ class MistralLarge5Model(nn.Module):
             next_layer = cast(MistralLarge5DecoderLayer, self.layers[idx + 1])
             cur_layer.next_wide_reads = next_layer.input_reads
             cur_layer.s8_out = next_layer.s8_in = s8
+            if s8 and next_layer.mlp is not None:
+                assert next_layer.ffn_wide_residual is not None
+                cur_layer.next_pass = (next_layer.attention_wide_residual, next_layer.ffn_wide_residual)
+                next_layer.premix_in = True
         if get_pp_group().is_last_rank and self.end_layer > self.start_layer:
             last_layer = cast(
                 MistralLarge5DecoderLayer, self.layers[self.end_layer - 1]
@@ -845,6 +862,12 @@ class MistralLarge5Model(nn.Module):
             last_layer.next_wide_reads = lambda: (
                 WideRead(self.wide_residual_readout, self.norm),
             )
+
+        if s8:
+            for layer in self.layers[self.start_layer : self.end_layer]:
+                layer.s8_mixer_update = trunk_fused.write_s8_update(layer.self_attn.o_proj)
+                if isinstance(layer.mlp, MistralLatentMoE):
+                    layer.mlp.s8_update = True
 
         self.sp_residual = make_sp_residual(vllm_config, self)
 

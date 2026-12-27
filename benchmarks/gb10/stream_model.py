@@ -8,7 +8,8 @@ approximations of the prefill trunk (fake-quantized operands, FP32-accumulating 
     python stream_model.py --ckpt DIR --text a.txt b.txt --tokens 8192 --variants ref prod prod+router8 ...
 
 A variant is `ref` (BF16 trunk, MXFP4 experts) or `prod` (the quantized production trunk) plus any of the switches
-in `SWITCHES`. `--save` / `--start` / `--stop` split the pass into pieces (streams kept on disk in between).
+in `SWITCHES`. `--save` / `--start` / `--stop` split the pass into pieces (streams kept on disk in between); a piece only
+starts from a state that ends at its `--start` and holds the same variants.
 """
 
 import argparse
@@ -421,6 +422,8 @@ def main() -> None:
     t0 = time.time()
     if a.start:
         d = torch.load(a.save)
+        if (d["next"], d["variants"]) != (a.start, a.variants):
+            raise SystemExit(f"{a.save} continues at sublayer {d['next']} with variants {d['variants']}")
         toks, states, pr.ids = d["toks"], d["states"], {k: v.cuda() for k, v in d["ids"].items()}
     else:
         from mistral_common.tokens.tokenizers.tekken import Tekkenizer
@@ -485,7 +488,10 @@ def main() -> None:
         print(s)
     if stop < len(pat):
         if a.save:
-            torch.save({"toks": toks, "states": states, "ids": {k: v.cpu() for k, v in pr.ids.items()}}, a.save)
+            ids = {k: v.cpu() for k, v in pr.ids.items()}
+            torch.save({"next": i, "variants": a.variants, "toks": toks, "states": states, "ids": ids}, a.save + ".part")
+            os.replace(a.save + ".part", a.save)  # a killed run leaves the previous piece's state
+            print(f"saved the state after sublayer {i} to {a.save}")
         return
     rl, nw, head = ck.get("wide_residual_readout.read_logit", "norm.weight", "output.weight")
     res = []

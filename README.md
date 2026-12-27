@@ -21,7 +21,8 @@ A modified vLLM engine for serving **NemoChonk-Nano-95B-A7B-Preview** to several
   steps in memory, a fused sparse-attention indexer with in-kernel top-k, MXFP8 / NVFP4 copies of the INT4
   trunk for large batches, and GEMM tilings measured on GB10.
 - **Speculative decoding.** The model's MTP layer drafts tokens with a 32K reduced draft vocabulary. The draft
-  length follows the batch size: 2 tokens for one running request, 1 token for 2 to 12, none from 13 up.
+  length follows the batch size: 2 tokens for one running request, 1 token for 2 to 12, none from 13 up. Where
+  the output repeats the request's own prompt or output, copied tokens are verified instead (`SPEC=copy`, the default).
 - **Japanese drafter.** MTP drafter weights distilled on Japanese self-generated data, published at
   [`konnosena/nemochonk-nano-ja-mtp-drafter`](https://huggingface.co/konnosena/nemochonk-nano-ja-mtp-drafter).
 
@@ -57,7 +58,8 @@ configuration with an earlier checkpoint of the drafter; at 32 users no tokens a
 - **Quantization.** Weights are quantized when the model loads: INT4 (group size 32) for the trunk linear
   layers, INT4 (group size 128) for the output head and the draft head, MXFP4 routed experts with MXFP8
   activations, and MXFP8 for the attention and latent projections. Prefill chunks of 256 tokens or more use
-  MXFP8 or NVFP4 (W4A4) copies of some trunk layers.
+  MXFP8 or NVFP4 (W4A4) copies of some trunk layers, and long prefill steps run the routed experts with NVFP4
+  activations.
 - **Routed-expert pruning during decode.** In decode batches of up to 64 tokens, each token may skip up to two
   of its ten routed experts: the lowest-weighted ones among the experts that no other token in the batch uses,
   so their weights are not read at all. Each token keeps at least eight experts. This is an approximation.
@@ -98,7 +100,8 @@ WORK_DIR=~/nemochonk-gb10 scripts/install_gb10.sh
 ```
 
 This pulls the container image, builds the GB10 kernels with the host's nvcc (`csrc_gb10/build.sh`), and
-installs this tree into a venv under `WORK_DIR` on top of the image's PyTorch.
+installs this tree into a venv under `WORK_DIR` on top of the image's PyTorch. After an update of this tree, run
+`csrc_gb10/build.sh` again; `serve_gb10.sh` does not start while a kernel library is missing.
 
 ### 5. Serve
 
@@ -127,9 +130,9 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 | `WORK_DIR` | `~/nemochonk-gb10` | venv, caches and logs |
 | `PORT` | `8080` | API port |
 | `HOST` | `127.0.0.1` | Bind address. `0.0.0.0` accepts clients from the network; the API has no authentication, so use it only on a trusted network. |
-| `SPEC` | `1` | `0` turns speculative decoding off (no drafter needed). `copy` keeps the MTP drafter and, where the output repeats the request's own prompt or output (code edits, quotes), verifies up to 31 copied tokens per step instead (15 with several requests); experimental. `dflash2` uses a DFlash2 block drafter instead of the MTP drafter; experimental, not yet measured on GB10. |
+| `SPEC` | `copy` | `copy` uses the MTP drafter and, where the output repeats the request's own prompt or output (code edits, quotes), verifies up to 31 copied tokens per step instead (15 with several requests). `1` uses the MTP drafter only. `0` turns speculative decoding off (no drafter needed). `dflash2` uses a DFlash2 block drafter instead of the MTP drafter; experimental, not yet measured on GB10. |
 | `DFLASH_DIR` | `~/models/NemoChonk-Nano-95B-A7B-DFlash2` | DFlash2 drafter (`config.json`, `model.safetensors`), for `SPEC=dflash2` |
-| `KV_BYTES` | 41666288693 (`SPEC=1`), 40592546869 (`SPEC=copy`), 43813772341 (`SPEC=0`) | KV cache size in bytes; set it empty for vLLM's automatic size |
+| `KV_BYTES` | 32212254720 (`SPEC=copy`, `dflash2`), 33285996544 (`SPEC=1`), 35433480192 (`SPEC=0`) | KV cache size in bytes; set it empty for vLLM's automatic size |
 | `MIN_P` | `0.005` | Default `min_p` for requests that do not set one (the model card recommends temperature 1.0, top_p 1.0, min_p 0.005). Empty = off |
 | `MOE_PRUNE` | `1` | `0` = exact top-10 expert routing |
 | `DETACH` | `0` | `1` = run in the background |

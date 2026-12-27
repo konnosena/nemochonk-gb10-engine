@@ -107,7 +107,8 @@ def box(tmp_path):
         shutil.copytree(REPO / part, engine / part)
     nv = "vllm/models/mistral/mistral_large5/nvidia"
     files = [f"engine/{nv}/{so}" for so in ("sw2/_sw2_C.so", "sw2/_sw2p_C.so", "sw2/_fpf_C.so", "sw2/_fpf6_C.so",
-                                             "fidx/_fidx_C.so", "wyp/_wyp_C.so", "wyp/_wyr_C.so")]
+                                             "sw2/_fpf7_C.so", "sw2/_fpf7w_C.so", "fidx/_fidx_C.so", "wyp/_wyp_C.so",
+                                             "wyp/_wyr_C.so", "wyp/_wyf_C.so", "tpf/_tpf_C.so", "smqa/_smqa_C.so")]
     files += ["model/tekken.json", "work/venv/bin/vllm", "dr/nemochonk-nano-ja-mtp-drafter.safetensors",
               "dr/draft_vocab_32k.json", "df/model.safetensors"]
     for name in files:
@@ -143,19 +144,24 @@ def calls(tmp):
 
 def test_runs_each_configuration_and_stops_it(box):
     tmp = box[0]
-    r = ab(box, "--configs", "base,all16k,dflash2,base")
+    r = ab(box, "--configs", "base,previous,dflash2,base")
     print(r.stdout, r.stderr)
     assert r.returncode == 0
     assert not (tmp / "container.json").exists()
-    base, all16k, dflash2, base2 = [c for c in calls(tmp) if c[0] == "run"]
-    envs = [x for i, x in enumerate(all16k) if all16k[i - 1] == "-e"]
-    assert envs[-9:-7] == ["SW2_FUSED_V7=1", "VLLM_ML5_GDP_FUSE_IN=1"]
-    assert envs[-2] == "NEMO_BUSY_BUDGET=12288" and envs[-1].startswith("AB_RUN=")
-    assert all16k[-2:] == ["--max-num-batched-tokens", "16384"]
+    base, previous, dflash2, base2 = [c for c in calls(tmp) if c[0] == "run"]
+    envs = [x for i, x in enumerate(previous) if previous[i - 1] == "-e"]
+    # the last value of a name wins
+    assert envs.index("SW2_FUSED_V7=1") < envs.index("SW2_FUSED_V7=0")
+    assert envs.index("NEMO_BUSY_BUDGET=8192") < envs.index("NEMO_BUSY_BUDGET=0")
+    assert envs[-1].startswith("AB_RUN=")
+    assert previous[-2:] == ["--max-num-batched-tokens", "12288"]
+    assert previous[previous.index("--kv-cache-memory-bytes") + 1] == "41666288693"
+    assert base[base.index("--kv-cache-memory-bytes") + 1] == "32212254720"
+    assert '"copy_min_match"' in base[base.index("--speculative-config") + 1]
     assert '"method":"dflash"' in dflash2[dflash2.index("--speculative-config") + 1]
-    assert "SW2_FUSED_V7=1" not in base
+    assert "SW2_FUSED_V7=0" not in base
     assert "own code, together" in r.stdout and "8/8" in r.stdout
-    assert "all16k: NLL +0.00 % (limit 1 %); prefill faster than noise: 256 " in r.stdout
+    assert "previous: NLL +0.00 % (limit 1 %); prefill faster than noise: 256 " in r.stdout
     runs = json.loads((tmp / "out.json").read_text())["runs"]
     assert runs[0]["nll"]["en"] == {"tokens": 199, "nll": 2.0}
     assert runs[0]["decode"]["t1"]["spec"] == {"drafts": 10, "accepted_tokens": 15}
@@ -184,10 +190,10 @@ def test_container_name_in_use(box):
 @pytest.mark.parametrize("mode", ["run_fails", "exits", "measure_fails"])
 def test_failure_leaves_no_container(box, mode):
     tmp = box[0]
-    r = ab(box, "--configs", "base,all", STUB_MODE=mode)
+    r = ab(box, "--configs", "base,previous", STUB_MODE=mode)
     print(r.stdout, r.stderr)
     assert r.returncode == 1
-    assert "base: FAILED" in r.stdout and "all: FAILED" in r.stdout
+    assert "base: FAILED" in r.stdout and "previous: FAILED" in r.stdout
     assert not (tmp / "container.json").exists()
 
 

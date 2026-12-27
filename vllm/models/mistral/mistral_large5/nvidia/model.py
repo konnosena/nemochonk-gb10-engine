@@ -105,7 +105,7 @@ from vllm.models.mistral.mistral_large5.nvidia.sp_residual import (
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
     MistralSparseMQAAttention,
 )
-from vllm.models.mistral.mistral_large5.nvidia import wide_hq as _hq
+from vllm.models.mistral.mistral_large5.nvidia import trunk_fused, wide_hq as _hq
 
 # round 10: VLLM_ML5_WIDE_HQ_DSA=1 (with VLLM_ML5_WIDE_HQ) -> in DSA blocks with an indexer the wide
 # read + RMSNorm also writes qkv_proj's Humming MXFP8 input (as for the GDP blocks; the indexer keeps reading the
@@ -419,6 +419,8 @@ class MistralLarge5DecoderLayer(nn.Module):
         # Populated by MistralLarge5Model to fuse this block's final write with
         # the next block's reads (or the final readout on the last block).
         self.next_wide_reads: Callable[[], tuple[WideRead, ...]] | None = None
+        # Large calls find / leave the residual streams in wide_hq's INT8 format.
+        self.s8_in = self.s8_out = False
 
     def sp_residual_mxfp8_readers(
         self,
@@ -444,6 +446,7 @@ class MistralLarge5DecoderLayer(nn.Module):
                 self.attention_wide_residual,
                 self.input_layernorm,
                 self.self_attn.wqkv_gate,
+                store_normed=not trunk_fused.takes_decay_beta(self.self_attn),
             )
         elif self.self_attn.indexer is None:
             mixer_read = WideRead(
@@ -466,6 +469,8 @@ class MistralLarge5DecoderLayer(nn.Module):
                 self.mlp.shortcut_wide_residual,
                 self.mlp.shortcut_norm,
                 self.mlp.routed_expert_down_proj,
+                store_normed=self.routed_moe_overlap is not None
+                or not trunk_fused.takes_router(self.mlp),
             )
             return (mixer_read, shortcut_read)
         return (mixer_read,)
@@ -559,7 +564,6 @@ class MistralLarge5DecoderLayer(nn.Module):
             )
 
         if isinstance(self.self_attn, MistralGDPAttention):
-            assert normed is not None
             mixer_output = self.self_attn(
                 positions, normed, qkv_gate_input=linear_input
             )
@@ -605,7 +609,8 @@ class MistralLarge5DecoderLayer(nn.Module):
                 )
             if defer:
                 _, (ffn_result,) = _hq.wide_reads_hq(
-                    residual_streams, (ffn_read,), connection, update, None, store_streams=False
+                    residual_streams, (ffn_read,), connection, update, None, store_streams=False,
+                    s8_in=self.s8_in,
                 )
                 pending = (connection, update)
             else:
@@ -690,9 +695,7 @@ class MistralLarge5DecoderLayer(nn.Module):
                             shortcut = gather(shortcut)
                         down_proj_input: torch.Tensor | QuantizedActivation = shortcut
                     else:
-                        shortcut_opt, down_proj_input = block_input[1]
-                        assert shortcut_opt is not None
-                        shortcut = shortcut_opt
+                        shortcut, down_proj_input = block_input[1]
                     routed_output, shared_output = self.mlp(
                         ffn_input,
                         shortcut,
@@ -719,7 +722,7 @@ class MistralLarge5DecoderLayer(nn.Module):
             if extra_update is not None:
                 update = update + extra_update
             return connection.write(residual_streams, update), None
-        if pending is not None:
+        if pending is not None or self.s8_in or self.s8_out:
             return _hq.wide_reads_hq(
                 residual_streams,
                 reads_for(self.next_wide_reads()),
@@ -727,6 +730,8 @@ class MistralLarge5DecoderLayer(nn.Module):
                 update,
                 extra_update,
                 pending=pending,
+                s8_in=self.s8_in,
+                s8_out=self.s8_out,
             )
         return connection.write_and_read(
             residual_streams,
@@ -812,11 +817,20 @@ class MistralLarge5Model(nn.Module):
             self.wide_residual_readout = PPMissingLayer()
             self.norm = PPMissingLayer()
 
+        s8 = (
+            _hq.S8
+            and moe_side_stream is None
+            and not fuse_wide_ar
+            and parallel_config.world_size == 1
+            and not self.residual_in_fp32
+            and vllm_config.model_config.dtype == torch.bfloat16
+        )
         # Wire cross-block wide-residual write+read fusion.
         for idx in range(self.start_layer, self.end_layer - 1):
             cur_layer = cast(MistralLarge5DecoderLayer, self.layers[idx])
             next_layer = cast(MistralLarge5DecoderLayer, self.layers[idx + 1])
             cur_layer.next_wide_reads = next_layer.input_reads
+            cur_layer.s8_out = next_layer.s8_in = s8
         if get_pp_group().is_last_rank and self.end_layer > self.start_layer:
             last_layer = cast(
                 MistralLarge5DecoderLayer, self.layers[self.end_layer - 1]

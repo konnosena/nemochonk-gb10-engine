@@ -46,6 +46,7 @@ from vllm.models.mistral.mistral_large5.nvidia.wide_residual import WideResidual
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.models.mistral.mistral_large5.nvidia import moe_prune as _moe_prune
+from vllm.models.mistral.mistral_large5.nvidia import trunk_fused
 
 RouterBiasSpace = Literal["logit", "score"]
 
@@ -389,6 +390,7 @@ class MistralLatentMoE(nn.Module):
             prefix=f"{prefix}.shared_experts",
             reduce_results=reduce_results,
         )
+        self.fused_key = trunk_fused.register_moe(self)
 
     def routed_prologue(
         self,
@@ -441,7 +443,7 @@ class MistralLatentMoE(nn.Module):
     def forward(
         self,
         ffn_input: torch.Tensor | QuantizedActivation,
-        router_input: torch.Tensor,
+        router_input: torch.Tensor | None,
         down_proj_input: torch.Tensor | QuantizedActivation,
         *,
         scatter: Callable[[torch.Tensor], torch.Tensor] | None = None,
@@ -452,11 +454,16 @@ class MistralLatentMoE(nn.Module):
             routed_input, _ = self.routed_expert_down_proj(down_proj_input)
             routed_input = gather_routed(routed_input)
         else:
-            router_logits, _ = self.gate(router_input)
+            if router_input is None:
+                router_logits = trunk_fused.router_logits(self, down_proj_input)
+            else:
+                router_logits, _ = self.gate(router_input)
             routed_input, _ = self.routed_expert_down_proj(down_proj_input)
         routed_output = self.experts(routed_input, router_logits)
         if scatter is not None:
             routed_output = scatter(routed_output)
+        elif (fused := trunk_fused.moe_outputs(self, routed_output, ffn_input)) is not None:
+            return fused
         routed_output = self.routed_expert_norm(routed_output)
         routed_output, _ = self.routed_expert_up_proj(routed_output)
         shared_output = self.shared_experts(ffn_input)

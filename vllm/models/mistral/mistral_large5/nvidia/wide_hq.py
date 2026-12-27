@@ -18,6 +18,11 @@ A linear opts in through `layer._ml5_hq = (mode, min_rows)` (set when its weight
 min_rows (the trunk twins' INT4 range) get the bf16 rows instead: the norm op and the consumer op make the same
 choice from the same row count at run time, so no Python branch is traced on the symbolic batch size.
 Enabled by VLLM_ML5_WIDE_HQ=1.
+
+VLLM_ML5_WIDE_S8=1 (default off; needs VLLM_ML5_WIDE_DEFER=1): from S8_MIN_ROWS rows on, the residual streams lie between
+two blocks as INT8 with one BF16 scale per 32 values, in the first 17/32 of the same BF16 buffer. Reads of the block that
+writes use the unrounded streams. These calls run a CUDA kernel (csrc_gb10/tpf/tpf_wide.cuh) with the arithmetic of the
+Triton one; only the FP32 order of the RMS sums differs.
 """
 
 import os
@@ -30,6 +35,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Dynamic,
     kNvfp4DynamicToken,
 )
+from vllm.models.mistral.mistral_large5.nvidia import trunk_fused
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -39,6 +45,11 @@ from vllm.utils.torch_utils import direct_register_custom_op
 _NO_PDL = frozenset(__import__("os").environ.get("VLLM_ML5_NO_PDL", "").split(","))
 
 HQ = os.environ.get("VLLM_ML5_WIDE_HQ", "0") == "1"
+DEFER = os.environ.get("VLLM_ML5_WIDE_DEFER", "0") == "1"
+S8 = HQ and DEFER and os.environ.get("VLLM_ML5_WIDE_S8", "0") == "1"
+S8_MIN_ROWS = 256  # above the 128-token CUDA-graph sizes
+# Readers that take the quantized rows from trunk_fused.MIN_TOKENS rows on want the normed ones below it.
+KEEP_NORMED_BELOW = trunk_fused.MIN_TOKENS if trunk_fused.DECAY_BETA or trunk_fused.ROUTER else 0
 _LOGGED: list = []
 _T = torch.Tensor
 _HqOutputs = tuple[_T, _T, _T, _T, _T, _T, _T, _T, _T]
@@ -185,6 +196,28 @@ def _wide_hq_kernel(
                        eps2, HIDDEN_SIZE, BLOCK_SIZE, STORE_NORMED2, QMODE2)
 
 
+@triton.jit
+def _norm_mx8_kernel(
+    x_ptr, weight_ptr, q_ptr, s_ptr, x_row_stride, eps, HIDDEN_SIZE: tl.constexpr, BLOCK_SIZE: tl.constexpr
+) -> None:
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_SIZE)
+    mask = cols < HIDDEN_SIZE
+    x = tl.load(x_ptr + row * x_row_stride + cols, mask=mask, other=0.0)
+    _norm_store_hq(x, weight_ptr, x_ptr, q_ptr, s_ptr, s_ptr, row, cols, mask, x_row_stride, eps,
+                   HIDDEN_SIZE, BLOCK_SIZE, STORE_NORMED=False, QMODE=2)
+
+
+def norm_mx8(x: torch.Tensor, weight: torch.Tensor, eps: float) -> tuple[torch.Tensor, torch.Tensor]:
+    """RMSNorm of the bf16 rows x [T, K] as a mode 2 Humming input."""
+    t, k = x.shape
+    q = x.new_empty((t, k), dtype=torch.float8_e4m3fn)
+    s = x.new_empty((t, k // 32), dtype=torch.uint8)
+    _norm_mx8_kernel[(t,)](x, weight, q, s, x.stride(0), eps, HIDDEN_SIZE=k,
+                           BLOCK_SIZE=triton.next_power_of_2(k), num_warps=4, enable_fp_fusion=False)
+    return q, s
+
+
 def _hq_outputs(streams: torch.Tensor, weight: torch.Tensor, mode: int, present: bool):
     t = streams.shape[0]
     k = weight.shape[0]
@@ -226,6 +259,8 @@ def _wide_hq_fake(
     retention_logit0: torch.Tensor | None,
     max_forget0: float,
     store_streams: bool,
+    s8_in: bool,
+    s8_out: bool,
 ) -> _HqOutputs:
     new_streams = (
         torch.empty_like(streams, memory_format=torch.contiguous_format)
@@ -263,11 +298,13 @@ def _wide_hq(
     retention_logit0: torch.Tensor | None,
     max_forget0: float,
     store_streams: bool,
+    s8_in: bool,
+    s8_out: bool,
 ) -> _HqOutputs:
     outputs = _wide_hq_fake(streams, update, extra_update, write_logit, retention_logit, max_forget,
                             read_logit, weight, eps, store_normed, mode, min_rows, read_logit2, weight2,
                             eps2, store_normed2, mode2, min_rows2, update0, write_logit0, retention_logit0,
-                            max_forget0, store_streams)
+                            max_forget0, store_streams, s8_in, s8_out)
     new_streams, out, q, s, ts, out2, q2, s2, ts2 = outputs
     num_tokens, width = streams.shape
     if num_tokens == 0:
@@ -275,8 +312,9 @@ def _wide_hq(
     read2 = read_logit2 is not None
     qm = mode if num_tokens >= min_rows else 0
     qm2 = mode2 if read2 and num_tokens >= min_rows2 else 0
-    sn = store_normed or qm == 0
-    sn2 = read2 and (store_normed2 or qm2 == 0)
+    keep = num_tokens < KEEP_NORMED_BELOW
+    sn = store_normed or qm == 0 or keep
+    sn2 = read2 and (store_normed2 or qm2 == 0 or keep)
     if not read2:
         read_logit2, weight2, eps2 = read_logit, weight, eps
         out2, q2, s2, ts2 = out, q, s, ts
@@ -287,6 +325,20 @@ def _wide_hq(
     assert update0 is None or (update is not None and store_streams)
     if update is None:
         update = streams
+    if (
+        S8
+        and write
+        and num_tokens >= S8_MIN_ROWS
+        and (num_streams, hidden_size, streams.dtype, weight.dtype) == (3, 3072, torch.bfloat16, torch.bfloat16)
+    ):
+        trunk_fused.wide_pass(
+            streams, new_streams, write, (write_logit, retention_logit, max_forget), update, extra_update,
+            None if update0 is None else (write_logit0, retention_logit0, max_forget0, update0),
+            ((read_logit, weight, out, q, s, ts, eps, qm, sn),
+             (read_logit2, weight2, out2, q2, s2, ts2, eps2, qm2, sn2) if read2 else None),
+            s8_in, s8_out)
+        return outputs
+    assert not (s8_in or s8_out) or num_tokens < S8_MIN_ROWS, "INT8 streams need the CUDA kernel"
     if not _LOGGED:
         _LOGGED.append(1)
         from vllm.logger import init_logger
@@ -326,15 +378,13 @@ direct_register_custom_op(
 )
 
 
-DEFER = os.environ.get("VLLM_ML5_WIDE_DEFER", "0") == "1"
-
-
 def wide_reads_hq(streams, reads, connection, update, extra_update, modes=None, *, pending=None,
-                  store_streams=True):
+                  store_streams=True, s8_in=False, s8_out=False):
     """wide_residual.wide_reads with Humming-format outputs for the reads whose linear opted in.
 
     pending = (connection0, update0): a write whose new streams were not stored (store_streams=False on the
     earlier call); it is redone here, in the same arithmetic, before this call's write (VLLM_ML5_WIDE_DEFER).
+    s8_in / s8_out: large calls find / leave the streams in the INT8 format (VLLM_ML5_WIDE_S8).
     """
     if modes is None:
         modes = [mode_of(r.linear) if HQ else (0, 0) for r in reads]
@@ -359,6 +409,8 @@ def wide_reads_hq(streams, reads, connection, update, extra_update, modes=None, 
         conn0.retention_logit if conn0 is not None else None,
         conn0.max_forget if conn0 is not None else 0.0,
         store_streams,
+        s8_in,
+        s8_out,
     )
     results = []
     for i, (r, (m, mr)) in enumerate(zip(reads, modes, strict=True)):

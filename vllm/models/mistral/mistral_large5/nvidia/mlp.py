@@ -13,6 +13,7 @@ from torch import nn
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.models.mistral.mistral_large5.nvidia import trunk_fused
 from vllm.models.mistral.mistral_large5.nvidia.sp_residual import call_row_parallel
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, tldevice, triton
@@ -201,9 +202,7 @@ def _w2_mx8_key(w2: nn.Module) -> int:
     key = getattr(qm, "_mx8_key", -1)
     if key < 0 or getattr(qm, "_fp4", False) or getattr(w2, "bias", None) is not None:
         return -1
-    from vllm.models.mistral.mistral_large5.nvidia import trunk_mx8 as _tm
-
-    return key if isinstance(getattr(qm, "_mx8", None), _tm._Mx8Twin) else -1
+    return key
 
 
 class ClampedReLU2FeedForward(nn.Module):
@@ -240,14 +239,18 @@ class ClampedReLU2FeedForward(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor | QuantizedActivation
     ) -> torch.Tensor:
-        x, _ = self.w1(hidden_states)
         if RELU2_MX8 and self.w2.tp_size == 1:
             from vllm.models.mistral.mistral_large5.nvidia.sp_residual import _active_sp
 
             key = _w2_mx8_key(self.w2)
             active = _active_sp.get()
             if key >= 0 and (active is None or self.w2 not in active.fused_linears):
-                return torch.ops.vllm.ml5_relu2_mx8_w2(x, self.clamp_scale, key, self.w2.output_size_per_partition)
+                n = self.w2.output_size_per_partition
+                if (out := trunk_fused.w1_w2(self.w1, hidden_states, self.clamp_scale, key, n)) is not None:
+                    return out
+                x, _ = self.w1(hidden_states)
+                return torch.ops.vllm.ml5_relu2_mx8_w2(x, self.clamp_scale, key, n)
+        x, _ = self.w1(hidden_states)
         x = torch.ops.vllm.mistral_large5_clamped_relu2(x, self.clamp_scale)
         x, _ = call_row_parallel(self.w2, x)
         return x

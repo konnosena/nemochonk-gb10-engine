@@ -52,6 +52,7 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
 )
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.models.mistral.mistral_large5.nvidia import trunk_fused
 from vllm.models.mistral.mistral_large5.nvidia.gdp_decode_prep import (
     MAX_NUM_LOGITS,
     gdn_decode_prep,
@@ -790,6 +791,10 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             quant_config=quant_config,
             prefix=f"{prefix}.wqkv_gate",
         )
+        self.fused_key = trunk_fused.register_gdp(self)
+        self._fused_rows: trunk_fused.FusedRows | None = None
+        if trunk_fused.GDP_IN:
+            self.wqkv_gate._ml5_prefill_gemm = functools.partial(trunk_fused.gdp_input, self)
         # Per-head decay/beta projections stay BF16: a few dozen outputs per rank
         # are below quantized GEMM minimums (MXFP8 needs N >= 128) and too small
         # to gain from quantization.
@@ -1139,7 +1144,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         return metadata
 
     def _use_fused_decode_prep(
-        self, metadata: GDNAttentionMetadata | None = None
+        self, hidden_states: torch.Tensor, metadata: GDNAttentionMetadata | None = None
     ) -> bool:
         """True for pure decode or spec-verify batches eligible for
         `gdn_decode_prep`. Piecewise CUDA graphs stay unfused because they
@@ -1161,10 +1166,14 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             and self.local_v_heads * (1 + self.num_householder) <= MAX_NUM_LOGITS
             and not isinstance(self.w_decay_beta, BaseLayerWithLoRA)
             and not envs.VLLM_BATCH_INVARIANT
+            and not (
+                trunk_fused.takes_decay_beta(self)
+                and hidden_states.shape[0] >= trunk_fused.MIN_TOKENS
+            )
         )
 
     def _decay_beta(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if self._use_fused_decode_prep():
+        if self._use_fused_decode_prep(hidden_states):
             return hidden_states.new_empty(
                 hidden_states.shape[0],
                 self.local_v_heads * (1 + self.num_householder),
@@ -1296,7 +1305,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             + metadata.num_decode_tokens
             + metadata.num_spec_decode_tokens
         )
-        if self._use_fused_decode_prep(metadata):
+        if self._use_fused_decode_prep(hidden_states, metadata):
             self._forward_fused_decodes(metadata, mixed_qkv, hidden_states, core_output)
         else:
             decay, beta = decay[:num_tokens], beta[:num_tokens]
@@ -1482,6 +1491,11 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         apply."""
         from vllm.models.mistral.mistral_large5.nvidia import gdp_wy_prefill as _gwy
 
+        fused, self._fused_rows = self._fused_rows, None
+        if fused is not None:
+            assert fused.rows.data_ptr() == mixed_qkv.data_ptr()
+            trunk_fused.gdp_prefill(self, metadata, fused, decay, self._beta_logits(beta), output)
+            return True
         if not (_gwy.CONV_FUSE and _gwy.ENABLED) or self.prefills_in_cudnn:
             return False
         num_tokens = mixed_qkv.shape[0]
@@ -1773,12 +1787,16 @@ class MistralGDPAttention(GatedDeltaNetAttention):
     def forward(
         self,
         positions: torch.Tensor,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | None,
         qkv_gate_input: torch.Tensor | QuantizedActivation,
     ) -> torch.Tensor:
         """Gated DeltaNet reads no positions. `qkv_gate_input` is wqkv_gate's input:
-        hidden_states, or the same tensor pre-quantized."""
+        hidden_states, or the same tensor pre-quantized. Without hidden_states, its
+        rows are only there for batches below trunk_fused.MIN_TOKENS."""
         del positions
+        quantized_only = hidden_states is None
+        if hidden_states is None:
+            hidden_states = qkv_gate_input.normed
         qkv_gate, _ = self.wqkv_gate(qkv_gate_input)
         mixed_qkv, gate = qkv_gate.split(
             [
@@ -1788,15 +1806,16 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             dim=-1,
         )
         layer_name = _encode_layer_name(self.prefix)
-        decay_beta = (
-            torch.ops.vllm.mistral_large5_gdp_decay_beta(
+        if quantized_only:
+            decay_beta = trunk_fused.decay_beta(self, qkv_gate_input)
+        elif torch.compiler.is_compiling():
+            decay_beta = torch.ops.vllm.mistral_large5_gdp_decay_beta(
                 hidden_states,
                 layer_name=layer_name,
                 num_outputs=self.local_v_heads * (1 + self.num_householder),
             )
-            if torch.compiler.is_compiling()
-            else self._decay_beta(hidden_states)
-        )
+        else:
+            decay_beta = self._decay_beta(hidden_states)
         decay, beta = decay_beta.split(
             [self.local_v_heads, self.local_v_heads * self.num_householder], dim=-1
         )

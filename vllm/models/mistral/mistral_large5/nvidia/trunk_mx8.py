@@ -36,6 +36,7 @@ from vllm.model_executor.layers.quantization.online.int4 import (
     Int4PerGroup16AsymLMHeadMethod,
     Int4PerGroup32AsymLMHeadMethod,
 )
+from vllm.models.mistral.mistral_large5.nvidia import trunk_fused
 
 logger = init_logger(__name__)
 
@@ -417,17 +418,17 @@ def _e2m1_round(v: torch.Tensor, lut: torch.Tensor, mid: torch.Tensor) -> torch.
 
 
 @torch.no_grad()
-def quantize_nvfp4_rows(weight: torch.Tensor, device: torch.device, mode: str = "mse",
-                        rows: int = 1024) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def quantize_nvfp4_rows(weight: torch.Tensor, device: torch.device, mode: str = "mse", rows: int = 1024,
+                        global_scale: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """[N, K] bf16 -> packed e2m1 uint8 [N, K/2] (low nibble = even k), e4m3 [N, K/16], FP32 [1] with
-    W ~ e2m1 * scale / global (the compressed-tensors convention Humming reads)."""
+    W ~ e2m1 * scale / global (the compressed-tensors convention Humming reads); global: chosen here unless given."""
     N, K = weight.shape
     lut = torch.tensor(_E2M1, device=device)
     mid = (lut[1:] + lut[:-1]) / 2
     amax = torch.zeros((), device=device)
     for r in range(0, N, rows):
         amax = torch.maximum(amax, weight[r : r + rows].to(device).float().abs().max())
-    gs = 448.0 * 6.0 / amax.clamp(min=1e-12)
+    gs = 448.0 * 6.0 / amax.clamp(min=1e-12) if global_scale is None else global_scale
     packed = torch.empty((N, K // 2), dtype=torch.uint8, device=device)
     scale = torch.empty((N, K // 16), dtype=torch.float8_e4m3fn, device=device)
     wq = torch.zeros((), dtype=torch.float64, device=device)
@@ -463,6 +464,8 @@ def quantize_nvfp4_rows(weight: torch.Tensor, device: torch.device, mode: str = 
         wq += (w.double() * d.double()).sum()
         qq += d.double().square().sum()
         del w, g, base, cands, best_err, best_s, best_q, q, d
+    if global_scale is not None:
+        return packed, scale, global_scale
     alpha = (wq / qq.clamp(min=1e-30)).float()  # Frobenius-optimal per-tensor factor: W ~ alpha * Q
     return packed, scale, (gs / alpha).reshape(1).float()
 
@@ -475,6 +478,7 @@ class _Mx8TwinMixin:
     _mx8_key: int = -1
     _mx8_n: int = 0
     _fp4: bool = False
+    _tiles: bool = False  # the twin is a trunk_fused.TileTwin
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if getattr(layer, "_already_called_process_weights_after_loading", False):
@@ -494,12 +498,14 @@ class _Mx8TwinMixin:
             if self._fp4:
                 packed, s4, gs4 = quantize_nvfp4_rows(weight, dev, FP4_SCALE)
                 nbytes = packed.numel() + s4.numel()
-                self._mx8 = _Fp4Twin(packed, s4, gs4, getattr(layer, "params_dtype", torch.bfloat16))
+                self._mx8 = (
+                    trunk_fused.TileTwin(packed, s4, gs4) if self._tiles
+                    else _Fp4Twin(packed, s4, gs4, getattr(layer, "params_dtype", torch.bfloat16)))
                 del packed, s4, gs4
             else:
                 q, s = quantize_mxfp8_rows(weight, dev)
                 nbytes = q.numel() + s.numel()
-                self._mx8 = _Mx8Twin(
+                self._mx8 = trunk_fused.TileTwin(q, s) if self._tiles else _Mx8Twin(
                     q,
                     s,
                     list(getattr(layer, "output_partition_sizes", [weight.shape[0]])),
@@ -508,7 +514,7 @@ class _Mx8TwinMixin:
                 del q, s
             self._mx8_n = int(weight.shape[0])
             self._mx8_key = len(_REGISTRY)  # registered before torch.compile traces apply()
-            if WIDE_HQ and _hq_capable(self._mx8) and getattr(layer, "tp_size", 1) == 1:
+            if WIDE_HQ and (self._tiles or _hq_capable(self._mx8)) and getattr(layer, "tp_size", 1) == 1:
                 # round 9: the wide norm may hand this layer its input pre-quantized
                 layer._ml5_hq = (3 if self._fp4 else 2, MIN_TOKENS)
             _REGISTRY.append((self, layer))
@@ -575,7 +581,11 @@ def _trunk_hq_linear_impl(x: torch.Tensor, q: torch.Tensor, s: torch.Tensor, ts:
     """Same row-count rule as wide_hq's norm op: from MIN_TOKENS rows on, q/s/ts hold the input."""
     method, layer = _REGISTRY[key]
     if x.shape[0] >= MIN_TOKENS:
-        out = method._mx8.run_q(q, s.view(torch.int32), ts if method._fp4 else None)
+        # a GEMM that also does the next pass's work (trunk_fused.py), when it takes this batch
+        fused = getattr(layer, "_ml5_prefill_gemm", None)
+        out = None if fused is None else fused(method._mx8, q, s, ts)
+        if out is None:
+            out = method._mx8.run_q(q, s.view(torch.int32), ts if method._fp4 else None)
         return out if bias is None else out + bias
     return method._apply_int4(layer, x, bias)
 
@@ -629,6 +639,7 @@ def make_method(group_size: int, prefix: str, layer=None):
 
         mi = re.search(r"layers\.(\d+)\.", prefix)
         m._fp4 = mi is None or int(mi.group(1)) >= FP4_SKIP
+    m._tiles = trunk_fused.wants_tiles(m._mx8_target, prefix)
     return m
 
 

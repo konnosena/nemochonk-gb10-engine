@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 NemoChonk GB10 contributors
-"""Sparse MQA prefill for groups of 8 queries (csrc_gb10/smqa) against the per-query kernel.
+"""Sparse MQA prefill for groups of 6 queries (csrc_gb10/smqa) against the per-query kernel.
 
 Needs a family-120 GPU and the library built for it (ARCH=120a csrc_gb10/build.sh smqa).
 """
@@ -21,9 +21,12 @@ pytestmark = pytest.mark.skipif(
 PAGE, STRIDE, TOPK, SCALE = 192, 448, 2048, 1 / 16  # other layers' rows lie between the pages
 
 
-def selection(history: int, pool: int) -> torch.Tensor:
-    """An unordered top-k row over the positions below history: half of it from a pool that the neighbours share."""
+def selection(history: int, pool: int, i: int) -> torch.Tensor:
+    """An unordered top-k row over the positions below history: half of it from a pool that the neighbours share. Pool 0:
+    nothing shared, and every third query jumps from the first 32 positions to the latest."""
     ix = torch.cat([torch.randperm(min(pool, history)), torch.randperm(history)])[: min(TOPK, history)].unique()
+    if pool == 0 and i % 3 == 0:
+        ix = torch.cat([torch.arange(32), torch.arange(history - TOPK + 32, history)])
     row = torch.full((TOPK,), -1, dtype=torch.int32)
     row[: len(ix)] = ix[torch.randperm(len(ix))].int()
     return row
@@ -32,15 +35,16 @@ def selection(history: int, pool: int) -> torch.Tensor:
 @pytest.mark.parametrize(
     "requests",
     [
-        [(8, 3000, 2048)] * 2,  # (queries, history before them, pool of shared positions): full groups
-        [(61, 40000, 1200)],  # half shared, and a last group of 5
-        [(16, 150000, 1)],  # nothing shared; more positions than one pass of the plan holds
+        [(6, 3000, 2048)] * 2,  # (queries, history before them, pool of shared positions): full groups
+        [(65, 40000, 1200)],  # half shared, and a last group of 5
+        [(18, 12000, 0)],  # a query's next tile is further away than the batches kept in shared memory
+        [(12, 150000, 1)],  # nothing shared; more positions than one pass of the plan holds
         [(3, 0, 1), (18, 0, 1), (11, 700, 300), (1, 5000, 9)],  # short histories, requests that meet inside a group
     ],
 )
 def test_matches_per_query_kernel(requests):
     torch.manual_seed(len(requests))
-    topk = torch.stack([selection(h + i + 1, pool) for n, h, pool in requests for i in range(n)]).cuda()
+    topk = torch.stack([selection(h + i + 1, pool, i) for n, h, pool in requests for i in range(n)]).cuda()
     req = torch.tensor([r for r, (n, _, _) in enumerate(requests) for _ in range(n)], dtype=torch.int32).cuda()
     pages = [-(-(n + h) // PAGE) for n, h, _ in requests]
     table = torch.zeros((len(requests), max(pages)), dtype=torch.int32)

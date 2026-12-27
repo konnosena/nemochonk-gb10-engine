@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 NemoChonk GB10 contributors
-"""Prefill sparse MQA for groups of 8 neighbouring queries (kernels: csrc_gb10/smqa).
+"""Prefill sparse MQA for groups of 6 neighbouring queries (kernels: csrc_gb10/smqa).
 
 VLLM_ML5_SMQA_UNION=1 (default off): prefill tokens of the FP8 cache path (VLLM_ML5_SMQA_PREFILL_FP8=1) load each cache
 row once per group, whichever of its queries selected it, instead of once per query. The kernels read the request-relative

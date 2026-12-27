@@ -1,37 +1,45 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 NemoChonk GB10 contributors
-// Sparse MQA prefill (16 heads of 256, BF16 queries, 528-byte FP8 [K | V | 4 scales] rows) for groups of 8 neighbouring
+// Sparse MQA prefill (16 heads of 256, BF16 queries, 528-byte FP8 [K | V | 4 scales] rows) for groups of 6 neighbouring
 // queries, which select mostly the same rows.
 //   plan : one CTA per group ORs a bit per query into a byte per position in SMEM and writes the union of the group's
-//          selections: cache row, the row's 4 power-of-two scales as E8M0 bytes, and the byte of members.
-//   attn : one CTA per group, one warp per query. The rows of the union pass once through a ring in SMEM; ldmatrix takes
-//          one address per lane, so every warp multiplies only the rows its query selected, 32 at a time.
+//          selections (cache row and byte of members) and each query's tiles: the places of 32 of its rows in the union.
+//   attn : one CTA per SM and group. Copy warps stream the rows of the union once through slots in SMEM, each reused as
+//          soon as its last user is done with it. Two warps per query (8 heads each) multiply the query's tiles: ldmatrix
+//          takes one address per lane.
 // BF16 q and FP32 p are split into two e4m3 terms (4 + 4 significant bits), each with its own E8M0 block scale, and
-// multiply the cached e4m3 K / V as they are. Both products and p stay in registers.
+// multiply the cached e4m3 K / V as they are. q, both products and p stay in registers.
 #include "../tpf/tpf_common.cuh"
 
+#include <type_traits>
 #include <utility>
 
 namespace smqa {
 
 using namespace tpf;
 
-constexpr int G = 8;                 // queries per group
+constexpr int G = 6;                 // queries per group
 constexpr int D = 256;               // head size
 constexpr int ROW = 528;             // bytes of a cache row
 constexpr int CAP = G * 2048;        // rows of a union
 constexpr int SEG = 96 * 1024;       // positions per pass of the plan
-constexpr int RS = 32;               // rows per stage of the ring
-constexpr int NS = 5;                // stages
-constexpr int PEND = 64;             // selected rows a warp has not used yet
+constexpr int NW = 2 * G;            // compute warps
+constexpr int NC = 4;                // copy warps: one alone issues at most 8 bytes per clock
+constexpr int NT = (NW + NC) * 32;
+constexpr int BATCH = 16;            // rows copied at once
+constexpr int SLOTS = 188;           // rows in SMEM
+constexpr int WINDOW = SLOTS / BATCH;  // batches a tile may span, so that the copy never waits for a slot forever
+constexpr int NB = 32;               // batches with entries in SMEM
+constexpr int TILES = 144;           // most tiles of a query (64 full, CAP / BATCH / WINDOW cut short), its end, 1 read ahead
+constexpr uint32_t NONE = 0xffff;
 constexpr float NINF = -__builtin_huge_valf();
 
 struct Plan {
   // [groups][CAP]
   uint32_t* rows;
-  uint32_t* scales;
   uint8_t* members;
-  int* count;  // [groups]
+  uint16_t* tiles;  // [groups][G][TILES][32], NONE: no row; an empty tile ends the list
+  int* count;       // [groups]
 };
 
 struct Args {
@@ -64,6 +72,7 @@ __global__ void __launch_bounds__(256, 1) plan_kernel(const Args a, int first) {
     const uint4* list = reinterpret_cast<const uint4*>(a.topk + (q0 + warp) * a.ldk);
     int hi = -1;
     if (mine)
+#pragma unroll 8
       for (int i = lane; i < a.topk_n / 4; i += 32) {
         const uint4 v = list[i];
         hi = max(hi, max(max(static_cast<int>(v.x), static_cast<int>(v.y)), max(static_cast<int>(v.z), static_cast<int>(v.w))));
@@ -81,12 +90,19 @@ __global__ void __launch_bounds__(256, 1) plan_kernel(const Args a, int first) {
       for (int i = tid; i < nw; i += 256) words[i] = 0;
       __syncthreads();
       if (mine)
-        for (int i = lane; i < a.topk_n / 4; i += 32) {
-          const uint4 v = list[i];
-          const uint32_t p[4] = {v.x - lo, v.y - lo, v.z - lo, v.w - lo};
+        for (int i = lane; i < a.topk_n / 4; i += 128) {
+          uint4 v[4];
 #pragma unroll
-          for (int e = 0; e < 4; ++e)
-            if (static_cast<int>(p[e] + lo) >= 0 && p[e] < SEG) atomicOr(&words[p[e] >> 2], 1u << (8 * (p[e] & 3) + warp));
+          for (int j = 0; j < 4; ++j) v[j] = list[i + 32 * j];
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            const uint32_t p[4] = {v[j].x, v[j].y, v[j].z, v[j].w};
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+              const uint32_t o = p[e] - lo;  // -1 and the other passes' positions fall outside
+              if (static_cast<int>(p[e]) >= lo && o < SEG) atomicOr(&words[o >> 2], 1u << (8 * (o & 3) + warp));
+            }
+          }
         }
       __syncthreads();
       const int per = (nw + 255) / 256 * 32, w0 = warp * per, w1 = min(nw, w0 + per);
@@ -115,44 +131,69 @@ __global__ void __launch_bounds__(256, 1) plan_kernel(const Args a, int first) {
           if (lane >= o) sum += y;
         }
         long long to = base + at + sum - own;
-#pragma unroll
-        for (int e = 0; e < 4; ++e) {
-          const uint32_t m = (w >> (8 * e)) & 255u;
-          if (!m) continue;
-          const int pos = lo + 4 * i + e;
-          const int page = pos / a.page;
+        if (w) {  // 4 positions of one page
+          const int pos = lo + 4 * i, page = pos / a.page;
           const long long row = page < a.ldb ? static_cast<long long>(blocks[page]) * a.page_rows + pos % a.page : -1;
-          const bool ok = row >= 0 && row < a.kv_rows;
-          a.plan.rows[to] = ok ? static_cast<uint32_t>(row) : 0u;
-          a.plan.members[to] = ok ? m : 0u;
-          if (ok) {
-            const uint4 s = *reinterpret_cast<const uint4*>(a.kv + row * ROW + 2 * D);
-            a.plan.scales[to] = s.x >> 23 | s.y >> 23 << 8 | s.z >> 23 << 16 | s.w >> 23 << 24;
+          const bool ok = row >= 0 && row + 4 <= a.kv_rows;
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            const uint32_t m = (w >> (8 * e)) & 255u;
+            if (!m) continue;
+            a.plan.rows[to] = ok ? static_cast<uint32_t>(row) + e : 0u;
+            a.plan.members[to++] = ok ? m : 0u;
           }
-          ++to;
         }
         at += __shfl_sync(0xffffffffu, sum, 31);
       }
       __syncthreads();
     }
   }
-  if (tid < RS && n % RS + tid < RS && n % RS) a.plan.members[base + n + tid] = 0;
+  if (n % BATCH && n % BATCH + tid < BATCH) a.plan.members[base + n + tid] = 0;
   if (tid == 0) a.plan.count[blockIdx.x] = n;
+  __syncthreads();
+  if (warp >= G) return;
+  uint16_t* places = reinterpret_cast<uint16_t*>(smem) + warp * 2048;
+  int c = 0;
+#pragma unroll 4
+  for (int i = 16 * lane; i < (n + 511) / 512 * 512; i += 512) {
+    const uint4 v = i < n ? *reinterpret_cast<const uint4*>(a.plan.members + base + i) : make_uint4(0, 0, 0, 0);
+    auto bits = [&](uint32_t w) { return ((w >> warp) & 0x01010101u) * 0x01020408u >> 24; };
+    uint32_t m = bits(v.x) | bits(v.y) << 4 | bits(v.z) << 8 | bits(v.w) << 12;
+    const int own = __popc(m);
+    int sum = own;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+      const int y = __shfl_up_sync(0xffffffffu, sum, o);
+      if (lane >= o) sum += y;
+    }
+    for (int to = c + sum - own; m; m &= m - 1) places[to++] = i + __ffs(m) - 1;
+    c += __shfl_sync(0xffffffffu, sum, 31);
+  }
+  __syncwarp();
+  uint16_t* to = a.plan.tiles + ((static_cast<long long>(blockIdx.x) * G + warp) * TILES) * 32 + lane;
+  for (int r = 0, rows = 1; rows; r += rows, to += 32) {
+    const uint32_t x = r + lane < c ? places[r + lane] : NONE;
+    const uint32_t first = __shfl_sync(0xffffffffu, x, 0) / BATCH;
+    const bool in = x != NONE && x / BATCH - first < WINDOW;
+    *to = in ? x : NONE;
+    rows = __popc(__ballot_sync(0xffffffffu, in));
+  }
 }
 
 // ------------------------------------------------------------------------------------------------------------- attn
 
 struct __align__(16) Smem {
-  uint8_t slot[NS * RS][ROW];
-  uint32_t at[G][PEND];      // stage << 8 | slot of a pending row
-  uint32_t sc[G][PEND];      // its scales
-  uint32_t scales[NS][RS];
-  uint8_t members[NS][RS];
-  u64 full[NS];
-  int oldest[G];             // first stage a warp still needs
-  int next;                  // stage to copy
+  uint8_t slot[SLOTS][ROW];
+  uint8_t place[NB][BATCH];    // slot of each row
+  u64 placed[NB], full[NB];    // the slots are chosen, the rows are in SMEM
+  int needed[NW];              // first batch whose places a warp still reads
+  uint32_t held[SLOTS];        // compute warps that have not used the row yet: queries of the first, of the second 8 heads
+  uint8_t free[BATCH];         // slots for the next batch
 };
 static_assert(sizeof(Smem) <= 101376, "smem");
+
+template <class T>
+__device__ __forceinline__ T now(const T& x) { return *const_cast<const volatile T*>(&x); }
 
 template <int OFF>
 __device__ __forceinline__ void ldm(uint32_t (&r)[4], uint32_t p) {
@@ -167,276 +208,358 @@ __device__ __forceinline__ void ldm_t(uint32_t (&r)[4], uint32_t p) {
 // d += A B^T, 32 e4m3 of k; the scale of row r / column n is byte BA / BB of lane 4 r + 2 TA (+ 1: the second 8 rows) /
 // 4 n + TB
 template <int BA, int TA, int BB, int TB>
-__device__ __forceinline__ void mma(float* d, const uint32_t* a, uint32_t b0, uint32_t b1, uint32_t sa, uint32_t sb) {
+__device__ __forceinline__ void mma(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2], uint32_t sa, uint32_t sb) {
   asm volatile(
       "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%12, %13}, {%11}, {%14, %15};\n"
       : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sa), "r"(sb), "n"(BA), "n"(TA), "n"(BB),
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(sa), "r"(sb), "n"(BA), "n"(TA), "n"(BB),
         "n"(TB));
 }
-__device__ __forceinline__ bool mbar_done(u64* b, uint32_t parity) {
+__device__ __forceinline__ bool arrived(u64* b, uint32_t parity) {
   uint32_t r;
-  asm volatile("{\n.reg .pred p;\nmbarrier.test_wait.parity.shared::cta.b64 p, [%1], %2;\nselp.u32 %0, 1, 0, p;\n}\n"
+  asm volatile("{\n.reg .pred p;\nmbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\nselp.u32 %0, 1, 0, p;\n}\n"
                : "=r"(r) : "r"(su(b)), "r"(parity) : "memory");
   return r != 0;
 }
+#ifdef SMQA_BOUNDED
+__device__ int gave_up[4];  // by stage: slots chosen, places free, slots free, rows arrived
+#endif
+// Waits until all lanes see it. With SMQA_BOUNDED it gives up after 2^31 clocks: false, and the warp has to leave.
+template <class F>
+__device__ __forceinline__ bool wait_for(int stage, F&& ready) {
+#ifdef SMQA_BOUNDED
+  const long long start = clock64();
+  while (!__all_sync(0xffffffffu, ready()))
+    if (__any_sync(0xffffffffu, clock64() - start > 1ll << 31)) {
+      if ((threadIdx.x & 31) == 0) atomicAdd(&gave_up[stage], 1);
+      return false;
+    }
+#else
+  while (!__all_sync(0xffffffffu, ready())) {}
+#endif
+  return true;
+}
+// *p &= mask, after all reads before it
+__device__ __forceinline__ void release(uint32_t* p, uint32_t mask) {
+  asm volatile("red.release.cta.shared.and.b32 [%0], %1;\n" ::"r"(su(p)), "r"(mask) : "memory");
+}
 
 // The two terms of 4 values: y = hi + lo / 16
-__device__ __forceinline__ void split4(uint32_t& hi, uint32_t& lo, float y0, float y1, float y2, float y3) {
-  float y[4] = {y0, y1, y2, y3}, h[4];
+__device__ __forceinline__ void split4(uint32_t& hi, uint32_t& lo, const float (&y)[4]) {
+  float h[4], l[4];
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
     h[i] = __uint_as_float((__float_as_uint(y[i]) + 0x00080000u) & 0xFFF00000u);
-    y[i] = (y[i] - h[i]) * 16.f;
+    if (fabsf(y[i]) < 0.015625f) h[i] = 0.f;  // below the normal range of e4m3
+    l[i] = (y[i] - h[i]) * 16.f;
   }
   hi = e4m3x2(h[0], h[1]) | e4m3x2(h[2], h[3]) << 16;
-  lo = e4m3x2(y[0], y[1]) | e4m3x2(y[2], y[3]) << 16;
+  lo = e4m3x2(l[0], l[1]) | e4m3x2(l[2], l[3]) << 16;
+}
+__device__ __forceinline__ float ex2(float x) {
+  float y;
+  asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x));
+  return y;
 }
 // E8M0 byte that brings a maximum of m into [2^7, 2^8), with room for the byte of the second term, 4 less
 __device__ __forceinline__ uint32_t block_exp(float m) { return max(static_cast<int>(__float_as_uint(m) >> 23) - 7, 4); }
 __device__ __forceinline__ float inv_exp(uint32_t e) { return __uint_as_float((254u - e) << 23); }
-__device__ __forceinline__ float quad_max(float x) {  // over the 4 lanes that hold a row
-  x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, 1));
-  return fmaxf(x, __shfl_xor_sync(0xffffffffu, x, 2));
+template <int FROM, int TO>
+__device__ __forceinline__ float max_over(float x) {  // over the lanes that differ in the bits FROM ... TO
+#pragma unroll
+  for (int o = FROM; o <= TO; o <<= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, o));
+  return x;
 }
 
-struct Query {
-  uint32_t hi[8][4], lo[8][4];  // A fragments per 32 values of k
-  uint32_t shi;                 // scales of 4 blocks of one row
+struct Query {  // 8 heads as B fragments per 32 values of k
+  uint32_t hi[8][2], lo[8][2];
+  uint32_t scale;  // of block c: byte 2 (c % 2) (+ 1: lo) of lane 4 n + c / 2
 };
 
-__device__ __forceinline__ void load_query(Query& q, const uint16_t* p, long long ldh, int lane) {
-  const int r = lane >> 2, t = lane & 3;
-  q.shi = 0;
+__device__ __forceinline__ void load_query(Query& q, const uint16_t* p, int lane) {
+  const int t = lane & 3;
+  q.scale = 0;
 #pragma unroll
   for (int c = 0; c < 8; ++c) {
-    uint32_t e[2];
+    const uint2 u = *reinterpret_cast<const uint2*>(p + 32 * c + 4 * t);
+    const uint2 v = *reinterpret_cast<const uint2*>(p + 32 * c + 4 * t + 16);
+    float x[2][4] = {{bf_lo(u.x), bf_hi(u.x), bf_lo(u.y), bf_hi(u.y)}, {bf_lo(v.x), bf_hi(v.x), bf_lo(v.y), bf_hi(v.y)}};
+    float m = 0.f;
 #pragma unroll
-    for (int h = 0; h < 2; ++h) {
-      const uint16_t* row = p + (r + 8 * h) * ldh + 32 * c + 4 * t;
-      const uint2 u = *reinterpret_cast<const uint2*>(row), v = *reinterpret_cast<const uint2*>(row + 16);
-      float x[8] = {bf_lo(u.x), bf_hi(u.x), bf_lo(u.y), bf_hi(u.y), bf_lo(v.x), bf_hi(v.x), bf_lo(v.y), bf_hi(v.y)};
-      float m = 0.f;
+    for (int i = 0; i < 8; ++i) m = fmaxf(m, fabsf(x[i >> 2][i & 3]));
+    const uint32_t e = block_exp(max_over<1, 2>(m));
 #pragma unroll
-      for (int i = 0; i < 8; ++i) m = fmaxf(m, fabsf(x[i]));
-      e[h] = block_exp(quad_max(m));
-      const float inv = inv_exp(e[h]);
-      split4(q.hi[c][h], q.lo[c][h], x[0] * inv, x[1] * inv, x[2] * inv, x[3] * inv);
-      split4(q.hi[c][2 + h], q.lo[c][2 + h], x[4] * inv, x[5] * inv, x[6] * inv, x[7] * inv);
-    }
-    if (c >> 2 == t >> 1) q.shi |= e[t & 1] << (8 * (c & 3));
+    for (int i = 0; i < 8; ++i) x[i >> 2][i & 3] *= inv_exp(e);
+    split4(q.hi[c][0], q.lo[c][0], x[0]);
+    split4(q.hi[c][1], q.lo[c][1], x[1]);
+    if (c >> 1 == t) q.scale |= (e | (e - 4) << 8) << (16 * (c & 1));
   }
 }
 
 template <int C>
-__device__ __forceinline__ void qk_step(float (&d)[4][4], const Query& q, uint32_t slo, uint32_t row, uint32_t sk) {
-  uint32_t b0[4], b1[4];
-  ldm<32 * C>(b0, row);
-  ldm<32 * C + 16>(b1, row);
-  constexpr int BA = C & 3, TA = C >> 2, BB = C >> 2;
-  mma<BA, TA, BB, 0>(d[0], q.hi[C], b0[0], b1[0], q.shi, sk);
-  mma<BA, TA, BB, 1>(d[1], q.hi[C], b0[1], b1[1], q.shi, sk);
-  mma<BA, TA, BB, 2>(d[2], q.hi[C], b0[2], b1[2], q.shi, sk);
-  mma<BA, TA, BB, 3>(d[3], q.hi[C], b0[3], b1[3], q.shi, sk);
-  mma<BA, TA, BB, 0>(d[0], q.lo[C], b0[0], b1[0], slo, sk);
-  mma<BA, TA, BB, 1>(d[1], q.lo[C], b0[1], b1[1], slo, sk);
-  mma<BA, TA, BB, 2>(d[2], q.lo[C], b0[2], b1[2], slo, sk);
-  mma<BA, TA, BB, 3>(d[3], q.lo[C], b0[3], b1[3], slo, sk);
+__device__ __forceinline__ void qk_step(float (&d)[2][4], const Query& q, uint32_t (&a)[2][4], uint32_t r0, uint32_t r1,
+                                        uint32_t sk) {
+  uint32_t k[2][4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    k[0][i] = a[0][i];
+    k[1][i] = a[1][i];
+  }
+  if constexpr (C < 7) {
+    ldm<32 * C + 32>(a[0], r0);
+    ldm<32 * C + 32>(a[1], r1);
+  }
+  constexpr int BA = C >> 2, BB = 2 * (C & 1), TB = C >> 1;
+  mma<BA, 0, BB, TB>(d[0], k[0], q.hi[C], sk, q.scale);
+  mma<BA, 1, BB, TB>(d[1], k[1], q.hi[C], sk, q.scale);
+  mma<BA, 0, BB + 1, TB>(d[0], k[0], q.lo[C], sk, q.scale);
+  mma<BA, 1, BB + 1, TB>(d[1], k[1], q.lo[C], sk, q.scale);
 }
 template <int... C>
-__device__ __forceinline__ void qk_all(float (&d)[4][4], const Query& q, uint32_t slo, uint32_t row, uint32_t sk,
+__device__ __forceinline__ void qk_all(float (&d)[2][4], const Query& q, uint32_t r0, uint32_t r1, uint32_t sk,
                                        std::integer_sequence<int, C...>) {
-  (qk_step<C>(d, q, slo, row, sk), ...);
+  uint32_t a[2][4];
+  ldm<0>(a[0], r0);
+  ldm<0>(a[1], r1);
+  (qk_step<C>(d, q, a, r0, r1, sk), ...);
 }
 
-// 16 value columns from C on, as two interleaved tiles of 8 (even / odd columns)
-template <int C, bool LO>
-__device__ __forceinline__ void pv_step(float (&acc)[2][4], const uint32_t (&hi)[4], const uint32_t (&lo)[4], uint32_t sp,
-                                        uint32_t row, uint32_t one) {
+struct Prob {  // p x the value scales of columns 0-127 / 128-255 as B fragments: [half][hi, lo]
+  uint32_t b[2][2][2];
+  uint32_t scale;  // byte 2 half + (hi, lo)
+};
+
+// 16 value columns from 16 C on: even columns are rows 0-7 of the tile, odd ones 8-15
+template <int C>
+__device__ __forceinline__ void pv_step(float (&acc)[4], const Prob& p, uint32_t (&v)[4], uint32_t row, uint32_t one) {
+  const uint32_t a[4] = {prmt(v[0], v[1], 0x6420), prmt(v[0], v[1], 0x7531), prmt(v[2], v[3], 0x6420),
+                         prmt(v[2], v[3], 0x7531)};
+  if constexpr (C < 15) ldm_t<D + 16 * C + 16>(v, row);
+  mma<0, 0, 2 * (C >> 3), 0>(acc, a, p.b[C >> 3][0], one, p.scale);
+  mma<0, 0, 2 * (C >> 3) + 1, 0>(acc, a, p.b[C >> 3][1], one, p.scale);
+}
+template <int... C>
+__device__ __forceinline__ void pv_all(float (&acc)[16][4], const Prob& p, uint32_t row, std::integer_sequence<int, C...>) {
   uint32_t v[4];
-  ldm_t<D + 16 * C>(v, row);
-  const uint32_t e0 = prmt(v[0], v[1], 0x6420), o0 = prmt(v[0], v[1], 0x7531);
-  const uint32_t e1 = prmt(v[2], v[3], 0x6420), o1 = prmt(v[2], v[3], 0x7531);
-  mma<0, 0, 0, 0>(acc[0], hi, e0, e1, sp, one);
-  mma<0, 0, 0, 0>(acc[1], hi, o0, o1, sp, one);
-  if constexpr (LO) {
-    mma<1, 0, 0, 0>(acc[0], lo, e0, e1, sp, one);
-    mma<1, 0, 0, 0>(acc[1], lo, o0, o1, sp, one);
+  ldm_t<D>(v, row);
+  (pv_step<C>(acc[C], p, v, row, 0x7F7F7F7Fu), ...);
+}
+
+// Copies rows 4 PART ... 4 PART + 3 of every batch; part 0 chooses the slots.
+template <int PART>
+__device__ __forceinline__ void copy_rows(Smem& sm, const Args& a, long long base, int batches, int lane) {
+  // Lanes 0-15 hold even batches, 16-31 odd ones, read 4 pairs ahead.
+  const int i = lane & (BATCH - 1);
+  uint32_t row[4], member[4];
+  auto read = [&](int pair, int k) {
+    const long long at = base + min(pair * 2 * BATCH, CAP - 2 * BATCH) + lane;
+    row[k] = a.plan.rows[at];
+    member[k] = a.plan.members[at];
+  };
+#pragma unroll
+  for (int k = 0; k < 4; ++k) read(k, k);
+  for (int b = 0; b < batches; ++b) {
+    const int e = b % NB, odd = b & 1;
+    const bool mine = lane >> 4 == odd && member[0];
+    const uint32_t some = __ballot_sync(0xffffffffu, mine) >> (BATCH * odd);
+    uint32_t at;
+    if constexpr (PART == 0) {
+      if (!wait_for(1, [&] { return lane >= NW || now(sm.needed[lane]) > b - NB; })) return;
+      const int want = __popc(some);
+      const bool ok = wait_for(2, [&] {
+        uint32_t used[SLOTS / 32 + 1];
+#pragma unroll
+        for (int k = 0; k <= SLOTS / 32; ++k)
+          used[k] = lane + 32 * k < SLOTS ? now(sm.held[lane + 32 * k]) : 1;
+        int found = 0;
+#pragma unroll
+        for (int k = 0; k <= SLOTS / 32; ++k) {
+          const uint32_t m = __ballot_sync(0xffffffffu, used[k] == 0);
+          const int to = found + __popc(m & ((1u << lane) - 1u));
+          if (used[k] == 0 && to < BATCH) sm.free[to] = lane + 32 * k;
+          found += __popc(m);
+        }
+        return found >= want;
+      });
+      if (!ok) return;
+      __syncwarp();
+      at = now(sm.free[__popc(some & ((1u << i) - 1u))]);
+      if (mine) {
+        sm.held[at] = member[0] | member[0] << G;
+        sm.place[e][i] = at;
+        cp16(&sm.slot[at][2 * D], a.kv + static_cast<long long>(row[0]) * ROW + 2 * D);
+      }
+      __syncwarp();
+      if (lane == 0) {
+        mbar_arrive(&sm.placed[e]);
+        mbar_arrive(&sm.full[e]);
+      }
+    } else {
+      if (!wait_for(0, [&] { return arrived(&sm.placed[e], (b / NB) & 1); })) return;
+      at = now(sm.place[e][i]);
+    }
+    auto copy = [&](int j) {
+      const uint32_t x = __shfl_sync(0xffffffffu, row[0], j + BATCH * odd), y = __shfl_sync(0xffffffffu, at, j + BATCH * odd);
+      cp16(&sm.slot[y][16 * lane], a.kv + static_cast<long long>(x) * ROW + 16 * lane);
+    };
+    constexpr int N = BATCH / NC;
+    if (some == (1u << BATCH) - 1u) {
+#pragma unroll
+      for (int j = 0; j < N; ++j) copy(PART * N + j);
+    } else {
+      for (uint32_t left = some & ((1u << N) - 1u) << (PART * N); left; left &= left - 1) copy(__ffs(left) - 1);
+    }
+    cp_arrive_noinc(&sm.full[e]);
+    if (odd) {
+#pragma unroll
+      for (int k = 0; k < 3; ++k) {
+        row[k] = row[k + 1];
+        member[k] = member[k + 1];
+      }
+      read(b / 2 + 4, 3);
+    }
   }
 }
-template <int C0, bool LO, int... C>
-__device__ __forceinline__ void pv_half(float (&acc)[16][2][4], const uint32_t (&hi)[4], const uint32_t (&lo)[4],
-                                        uint32_t sp, uint32_t row, uint32_t one, std::integer_sequence<int, C...>) {
-  (pv_step<C0 + C, LO>(acc[C0 + C], hi, lo, sp, row, one), ...);
-}
 
-__global__ void __launch_bounds__(256, 1) attn_kernel(const Args a, int first) {
+__global__ void __launch_bounds__(NT, 1) attn_kernel(const Args a, int first) {
   extern __shared__ __align__(16) uint8_t smem[];
   Smem& sm = *reinterpret_cast<Smem*>(smem);
-  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, t = lane & 3;
-  const long long query = static_cast<long long>(first + blockIdx.x) * G + warp;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, t = lane & 3, g = lane >> 2;
   const long long base = static_cast<long long>(blockIdx.x) * CAP;
-  const int nrows = a.plan.count[blockIdx.x], nst = (nrows + RS - 1) / RS;
-  const bool live = query < a.nq;
-  if (tid < NS) mbar_init(&sm.full[tid], 32);
-  if (tid < G) sm.oldest[tid] = 0;
-  if (tid == 0) sm.next = 0;
-  __syncthreads();
-
-  volatile int* oldest = sm.oldest;
-  volatile int* next = &sm.next;
-  auto copy_stage = [&]() {
-    int v = -1;
-    if (lane == 0) {
-      const int n = *next;
-      if (n < nst) {
-        int lo = oldest[0];
-#pragma unroll
-        for (int w = 1; w < G; ++w) lo = min(lo, oldest[w]);
-        if (n < lo + NS && atomicCAS(&sm.next, n, n + 1) == n) v = n;
-      }
-    }
-    v = __shfl_sync(0xffffffffu, v, 0);
-    if (v < 0) return false;
-    const int s = v % NS, r0 = v * RS;
-    const uint32_t row = r0 + lane < nrows ? a.plan.rows[base + r0 + lane] : ~0u;
-    cp4(&sm.scales[s][lane], a.plan.scales + base + r0 + lane);
-    if (lane < RS / 4) cp4(&sm.members[s][4 * lane], a.plan.members + base + r0 + 4 * lane);
-#pragma unroll 4
-    for (int i = 0; i < RS; ++i) {
-      const uint32_t r = __shfl_sync(0xffffffffu, row, i);
-      if (r != ~0u) cp16(&sm.slot[s * RS + i][16 * lane], a.kv + static_cast<long long>(r) * ROW + 16 * lane);
-    }
-    cp_arrive_noinc(&sm.full[s]);
-    return true;
-  };
-
-  Query q;
-  if (live) load_query(q, a.q + query * a.q_tok, a.q_head, lane);
-  const uint32_t slo = q.shi - 0x04040404u;
-  float acc[16][2][4], emax[2] = {NINF, NINF}, esum[2] = {0.f, 0.f};
-#pragma unroll
-  for (int c = 0; c < 16; ++c)
-#pragma unroll
-    for (int i = 0; i < 8; ++i) acc[c][i >> 2][i & 3] = 0.f;
-
-  uint32_t head = 0, tail = 0;
-  int in = 0, released = 0;
-  while (true) {
-    copy_stage();
-    while (tail - head < 32 && in < nst && *next > in && mbar_done(&sm.full[in % NS], (in / NS) & 1)) {
-      const int s = in % NS;
-      const bool sel = live && (sm.members[s][lane] >> warp & 1);
-      const uint32_t m = __ballot_sync(0xffffffffu, sel);
-      if (sel) {
-        const uint32_t i = (tail + __popc(m & ((1u << lane) - 1u))) % PEND;
-        sm.at[warp][i] = in << 8 | (s * RS + lane);
-        sm.sc[warp][i] = sm.scales[s][lane];
-      }
-      tail += __popc(m);
-      ++in;
-      __syncwarp();
-    }
-    const int n = min(tail - head, 32u);
-    int old = n ? static_cast<int>(sm.at[warp][head % PEND] >> 8) : in;
-    if (n == 32 || (n && (in == nst || in - old >= NS))) {
-      const uint32_t row = su(sm.slot[sm.at[warp][(head + (lane < n ? lane : 0)) % PEND] & 255u]);
-      float d[4][4];
-#pragma unroll
-      for (int i = 0; i < 16; ++i) d[i >> 2][i & 3] = 0.f;
-      qk_all(d, q, slo, row, sm.sc[warp][(head + 8 * t + (lane >> 2)) % PEND], std::make_integer_sequence<int, 8>());
-      float m0 = NINF, m1 = NINF;
-#pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        const bool ok = 8 * (i >> 1) + 2 * t + (i & 1) < n;
-        float& x = d[i >> 1][i & 1];
-        float& y = d[i >> 1][2 + (i & 1)];
-        x = ok ? x * a.scale_log2 : NINF;
-        y = ok ? y * a.scale_log2 : NINF;
-        m0 = fmaxf(m0, x);
-        m1 = fmaxf(m1, y);
-      }
-      m0 = fmaxf(quad_max(m0), emax[0]);
-      m1 = fmaxf(quad_max(m1), emax[1]);
-      if (__any_sync(0xffffffffu, m0 > emax[0] || m1 > emax[1])) {
-        const float f0 = exp2f(emax[0] - m0), f1 = exp2f(emax[1] - m1);
-        esum[0] *= f0;
-        esum[1] *= f1;
-#pragma unroll
-        for (int c = 0; c < 32; ++c) {
-          float* x = acc[c >> 1][c & 1];
-          x[0] *= f0; x[1] *= f0; x[2] *= f1; x[3] *= f1;
-        }
-        emax[0] = m0;
-        emax[1] = m1;
-      }
-#pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        float& x = d[i >> 1][i & 1];
-        float& y = d[i >> 1][2 + (i & 1)];
-        x = exp2f(x - m0);
-        y = exp2f(y - m1);
-        esum[0] += x;
-        esum[1] += y;
-      }
-      const uint32_t one = 0x7F7F7F7Fu;
-      auto half = [&](auto g) {
-        constexpr int g_ = decltype(g)::value;
-        float z[16], w0 = 0.f, w1 = 0.f;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-          const uint32_t s = sm.sc[warp][(head + 8 * (i >> 1) + 2 * t + (i & 1)) % PEND];
-          const float sv = __uint_as_float((s >> (16 + 8 * g_) & 255u) << 23);
-          const bool ok = 8 * (i >> 1) + 2 * t + (i & 1) < n;
-          z[2 * i] = ok ? d[i >> 1][i & 1] * sv : 0.f;
-          z[2 * i + 1] = ok ? d[i >> 1][2 + (i & 1)] * sv : 0.f;
-          w0 = fmaxf(w0, z[2 * i]);
-          w1 = fmaxf(w1, z[2 * i + 1]);
-        }
-        const uint32_t e0 = block_exp(quad_max(w0)), e1 = block_exp(quad_max(w1));
-        const float i0 = inv_exp(e0), i1 = inv_exp(e1);
-        uint32_t hi[4], lo[4];
-#pragma unroll
-        for (int j = 0; j < 2; ++j) {
-          split4(hi[2 * j], lo[2 * j], z[8 * j] * i0, z[8 * j + 2] * i0, z[8 * j + 4] * i0, z[8 * j + 6] * i0);
-          split4(hi[2 * j + 1], lo[2 * j + 1], z[8 * j + 1] * i1, z[8 * j + 3] * i1, z[8 * j + 5] * i1, z[8 * j + 7] * i1);
-        }
-        const uint32_t e = t & 1 ? e1 : e0, sp = e | (e - 4) << 8;
-        pv_half<8 * g_, true>(acc, hi, lo, sp, row, one, std::make_integer_sequence<int, 8>());
-      };
-      half(std::integral_constant<int, 0>());
-      half(std::integral_constant<int, 1>());
-      head += n;
-      old = tail != head ? static_cast<int>(sm.at[warp][head % PEND] >> 8) : in;
-    } else if (in == nst) {
-      break;
-    }
-    if (old != released) {
-      released = old;
-      __syncwarp();
-      __threadfence_block();
-      if (lane == 0) oldest[warp] = old;
-    }
+  const int batches = (a.plan.count[blockIdx.x] + BATCH - 1) / BATCH;
+  if (tid < NB) {
+    mbar_init(&sm.placed[tid], 1);
+    mbar_init(&sm.full[tid], 32 * NC + 1);
   }
-  if (lane == 0) oldest[warp] = nst;
+  if (tid < SLOTS) sm.held[tid] = 0;
+  if (tid < NW) sm.needed[tid] = 0;
+  __syncthreads();
+  if (warp >= NW) {
+    if (warp == NW) copy_rows<0>(sm, a, base, batches, lane);
+    if (warp == NW + 1) copy_rows<1>(sm, a, base, batches, lane);
+    if (warp == NW + 2) copy_rows<2>(sm, a, base, batches, lane);
+    if (warp == NW + 3) copy_rows<3>(sm, a, base, batches, lane);
+    return;
+  }
+
+  const int member = warp >> 1, half = 8 * (warp & 1);
+  const long long query = static_cast<long long>(first + blockIdx.x) * G + member;
+  const bool live = query < a.nq;
+  Query q;
+  if (live) load_query(q, a.q + query * a.q_tok + (half + g) * a.q_head, lane);
+  float acc[16][4], emax[2] = {NINF, NINF}, esum[2] = {0.f, 0.f};  // columns of acc, emax, esum: heads 2 t, 2 t + 1
+#pragma unroll
+  for (int c = 0; c < 16; ++c) acc[c][0] = acc[c][1] = acc[c][2] = acc[c][3] = 0.f;
+
+  const uint16_t* list = a.plan.tiles + ((static_cast<long long>(blockIdx.x) * G + member) * TILES) * 32 + lane;
+  uint32_t row = list[0], next = list[32];  // place in the union of this lane's row of the tile, of the next tile
+  int begin = __shfl_sync(0xffffffffu, row, 0) / BATCH;  // first batch of the tile
+  int full = 0;                                          // batches known to be in SMEM
+  // The entries of a batch may be replaced once no warp needs them: neither its places nor to see its arrival. Has to be
+  // said while waiting too: the next tile can begin more than NB batches after the last one.
+  auto publish = [&] {
+    if (lane == 0) sm.needed[warp] = min(begin, full);
+  };
+  while (true) {
+    const int n = __popc(__ballot_sync(0xffffffffu, row != NONE));
+    if (n == 0) break;
+    const int last = __shfl_sync(0xffffffffu, row, n - 1) / BATCH;
+    while (full <= last) {
+      if (!wait_for(3, [&] { return arrived(&sm.full[full % NB], (full / NB) & 1); })) return;
+      ++full;
+      publish();
+    }
+    const uint32_t slot = lane < n ? now(sm.place[row / BATCH % NB][row % BATCH]) : 0, addr = su(sm.slot[slot]);
+    begin = __shfl_sync(0xffffffffu, next, 0) / BATCH;
+    publish();
+    uint32_t scale = 0;  // E8M0 bytes: K halves, V halves
+    if (lane < n) {
+      const uint4 v = *reinterpret_cast<const uint4*>(&sm.slot[slot][2 * D]);
+      scale = v.x >> 23 | v.y >> 23 << 8 | v.z >> 23 << 16 | v.w >> 23 << 24;
+    }
+    float d[2][4] = {};
+    qk_all(d, q, __shfl_sync(0xffffffffu, addr, lane & 15) + 16 * (lane >> 4),
+           __shfl_sync(0xffffffffu, addr, 16 + (lane & 15)) + 16 * (lane >> 4), __shfl_sync(0xffffffffu, scale, 8 * t + g),
+           std::make_integer_sequence<int, 8>());
+
+    float m[2] = {NINF, NINF};
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      float& x = d[i >> 2][i & 3];
+      x = g + 8 * (i >> 1) < n ? x * a.scale_log2 : NINF;
+      m[i & 1] = fmaxf(m[i & 1], x);
+    }
+    uint32_t sv[4], top = 0;  // exponents of the value scales, first half in the low bits
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const uint32_t s = __shfl_sync(0xffffffffu, scale, g + 8 * k);
+      sv[k] = (s >> 16 & 0xff) | (s >> 24) << 16;
+      top = __vmaxu2(top, sv[k]);
+    }
+#pragma unroll
+    for (int o = 4; o <= 16; o <<= 1) top = __vmaxu2(top, __shfl_xor_sync(0xffffffffu, top, o));
+    m[0] = fmaxf(max_over<4, 16>(m[0]), emax[0]);
+    m[1] = fmaxf(max_over<4, 16>(m[1]), emax[1]);
+    if (__any_sync(0xffffffffu, m[0] > emax[0] || m[1] > emax[1])) {
+      const float f[2] = {ex2(emax[0] - m[0]), ex2(emax[1] - m[1])};
+#pragma unroll
+      for (int c = 0; c < 64; ++c) acc[c >> 2][c & 3] *= f[c & 1];
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        esum[h] *= f[h];
+        emax[h] = m[h];
+      }
+    }
+    Prob p;
+    {
+      float y[2][2][4];  // [head][half][row]
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        // p s as y in [0, 2^7], times 2^-7 max(s)
+        const uint32_t f = __vsubus2(sv[k] + 0x00860086u, top);
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const float x = ex2(d[k >> 1][2 * (k & 1) + h] - emax[h]);
+          esum[h] += x;
+          y[h][0][k] = x * __uint_as_float(f << 23);
+          y[h][1][k] = x * __uint_as_float(f >> 16 << 23);
+        }
+      }
+      uint32_t w[2][2][2];  // [head][half][hi, lo], bytes: the lane's 4 rows
+#pragma unroll
+      for (int i = 0; i < 4; ++i) split4(w[i >> 1][i & 1][0], w[i >> 1][i & 1][1], y[i >> 1][i & 1]);
+      // lane (head n, t) takes the rows of lanes g = 2 t, 2 t + 1 that hold head n
+      const int from = 8 * t + (g >> 1);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const uint32_t w0 = w[0][i >> 1][i & 1], w1 = w[1][i >> 1][i & 1];
+        const uint32_t x = __shfl_sync(0xffffffffu, g & 1 ? w1 : w0, from + 4 * (g & 1));
+        const uint32_t y1 = __shfl_sync(0xffffffffu, g & 1 ? w0 : w1, from + 4 * (~g & 1));
+        const uint32_t u0 = g & 1 ? y1 : x, u1 = g & 1 ? x : y1;
+        p.b[i >> 1][i & 1][0] = prmt(u0, u1, 0x5140);
+        p.b[i >> 1][i & 1][1] = prmt(u0, u1, 0x7362);
+      }
+      p.scale = (top & 0xffff) * 0x0101u + (top >> 16) * 0x01010000u - 0x0b070b07u;
+    }
+    pv_all(acc, p, addr, std::make_integer_sequence<int, 16>());
+    if (lane < n) release(&sm.held[slot], ~(1u << (warp & 1 ? G + member : member)));
+    row = next;
+    list += 32;
+    next = list[32];
+  }
+  if (lane == 0) sm.needed[warp] = 1 << 30;
   if (!live) return;
 
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
-    float s = esum[h];
-    s += __shfl_xor_sync(0xffffffffu, s, 1);
-    s += __shfl_xor_sync(0xffffffffu, s, 2);
-    esum[h] = s > 0.f ? rcpa(s) : 0.f;
-  }
+    float x = esum[h];
 #pragma unroll
-  for (int h = 0; h < 2; ++h) {
-    uint16_t* o = a.out + query * a.out_tok + ((lane >> 2) + 8 * h) * a.out_head + 4 * t;
+    for (int o = 4; o < 32; o <<= 1) x += __shfl_xor_sync(0xffffffffu, x, o);
+    x = x > 0.f ? rcpa(x) : 0.f;
+    uint16_t* o = a.out + query * a.out_tok + (half + 2 * t + h) * a.out_head + 2 * g;
 #pragma unroll
-    for (int c = 0; c < 16; ++c)
-      *reinterpret_cast<uint2*>(o + 16 * c) =
-          make_uint2(pack2(acc[c][0][2 * h] * esum[h], acc[c][1][2 * h] * esum[h]),
-                     pack2(acc[c][0][2 * h + 1] * esum[h], acc[c][1][2 * h + 1] * esum[h]));
+    for (int c = 0; c < 16; ++c) *reinterpret_cast<uint32_t*>(o + 16 * c) = pack2(acc[c][h] * x, acc[c][2 + h] * x);
   }
 }
 
@@ -447,7 +570,15 @@ using namespace smqa;
 extern "C" {
 
 int smqa_group() { return G; }
-long long smqa_scratch_bytes(int groups) { return static_cast<long long>(groups) * (CAP * 9 + 16); }
+#ifdef SMQA_BOUNDED
+// Waits given up since the last call, by stage
+int smqa_gave_up(int* stages) {
+  const int zero[4] = {};
+  return cudaMemcpyFromSymbol(stages, gave_up, sizeof(gave_up)) != cudaSuccess ||
+         cudaMemcpyToSymbol(gave_up, zero, sizeof(zero)) != cudaSuccess;
+}
+#endif
+long long smqa_scratch_bytes(int groups) { return static_cast<long long>(groups) * (CAP * 5 + G * TILES * 64 + 16); }
 
 // All pointers are device pointers; strides in elements, kv rows of 528 bytes. scratch: smqa_scratch_bytes(groups_per_run),
 // 16-byte aligned; the queries run in slices of that many groups. phase: 0 both kernels, 1 the plan only.
@@ -480,15 +611,16 @@ int smqa_prefill(const void* kv, long long kv_rows, const void* topk, long long 
   a.out_head = out_head;
   const long long cells = static_cast<long long>(groups_per_run) * CAP;
   a.plan.rows = static_cast<uint32_t*>(scratch);
-  a.plan.scales = a.plan.rows + cells;
-  a.plan.members = reinterpret_cast<uint8_t*>(a.plan.scales + cells);
-  a.plan.count = reinterpret_cast<int*>(a.plan.members + cells);
+  a.plan.members = reinterpret_cast<uint8_t*>(a.plan.rows + cells);
+  a.plan.tiles = reinterpret_cast<uint16_t*>(a.plan.members + cells);
+  a.plan.count = reinterpret_cast<int*>(a.plan.tiles + static_cast<long long>(groups_per_run) * G * TILES * 32);
   cudaStream_t s = static_cast<cudaStream_t>(stream);
   const int groups = (nq + G - 1) / G;
-  for (int g = 0; g < groups; g += groups_per_run) {
-    const int n = min(groups_per_run, groups - g);
+  const int runs = (groups + groups_per_run - 1) / groups_per_run, step = (groups + runs - 1) / runs;
+  for (int g = 0; g < groups; g += step) {
+    const int n = min(step, groups - g);
     plan_kernel<<<n, 256, SEG + 32, s>>>(a, g);
-    if (phase == 0) attn_kernel<<<n, 256, sizeof(Smem), s>>>(a, g);
+    if (phase == 0) attn_kernel<<<n, NT, sizeof(Smem), s>>>(a, g);
   }
   return cudaGetLastError() == cudaSuccess ? 0 : 2;
 }

@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 NemoChonk GB10 contributors
-"""Sparse MQA prefill: the per-query kernel against the one for groups of 8 queries.
+"""Sparse MQA prefill: the per-query kernel against the one for groups of 6 queries.
 
     csrc_gb10/build.sh smqa
+    NVCC_APPEND_FLAGS=-DSMQA_BOUNDED csrc_gb10/build.sh smqa  # waits that give up after about a second, for new kernels
     python csrc_gb10/bench/bench_smqa.py                      # synthetic selections
     python csrc_gb10/bench/bench_smqa.py --data step.pt ...   # {q, topk, kv, scale} of a real step
 
@@ -11,6 +12,7 @@ Frobenius error against FP64 attention over 64 of the queries.
 """
 
 import argparse
+import ctypes
 import time
 
 import torch
@@ -102,9 +104,18 @@ def run(name: str, d: dict, args) -> None:
     def grouped(plan_only=False):
         union.prefill(q, rows, topk, req, table, PAGE, PAGE, d["scale"], new, scratch, plan_only)
 
+    def check():
+        lost = (ctypes.c_int * 4)()
+        if hasattr(union._lib(), "smqa_gave_up") and (union._lib().smqa_gave_up(lost) or any(lost)):
+            raise SystemExit(f"{name}: waits given up, by stage: {list(lost)}")
+
+    grouped()
+    torch.cuda.synchronize()
+    check()
     t_old = gpu_ms(per_query, args.reps) if not args.skip_old else per_query() or float("nan")
     t_new, t_plan = gpu_ms(grouped, args.reps), gpu_ms(lambda: grouped(True), args.reps)
     grouped()
+    check()
     pick = torch.arange(0, n, max(1, n // 64), device="cuda")
     ref = exact(q[pick], kv, topk[pick], d["scale"])
     e_old, e_new = (((x[pick].double() - ref).norm() / ref.norm()).item() for x in (old, new))

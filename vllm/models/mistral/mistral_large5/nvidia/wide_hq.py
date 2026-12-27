@@ -19,6 +19,9 @@ min_rows (the trunk twins' INT4 range) get the bf16 rows instead: the norm op an
 choice from the same row count at run time, so no Python branch is traced on the symbolic batch size.
 Enabled by VLLM_ML5_WIDE_HQ=1.
 
+VLLM_ML5_WIDE_HQ_DSA=1 (default off): also for qkv_proj of the sparse attention blocks with an indexer, which keeps reading
+the bf16 rows; its layer norm then writes the quantized input of the query projection.
+
 VLLM_ML5_WIDE_S8=1 (default off; needs VLLM_ML5_WIDE_DEFER=1): from trunk_fused.MIN_TOKENS rows on, the residual
 streams lie between two blocks as INT8 with one BF16 scale per 32 values, in the first 17/32 of the same BF16 buffer. Reads
 of the block that writes use the unrounded streams. These calls run a CUDA kernel (csrc_gb10/tpf/tpf_wide.cuh) with the
@@ -47,6 +50,7 @@ _NO_PDL = frozenset(__import__("os").environ.get("VLLM_ML5_NO_PDL", "").split(",
 HQ = os.environ.get("VLLM_ML5_WIDE_HQ", "0") == "1"
 DEFER = os.environ.get("VLLM_ML5_WIDE_DEFER", "0") == "1"
 S8 = HQ and DEFER and trunk_fused.S8
+DSA = HQ and os.environ.get("VLLM_ML5_WIDE_HQ_DSA", "0") == "1"
 _LOGGED: list = []
 _T = torch.Tensor
 _HqOutputs = tuple[_T, _T, _T, _T, _T, _T, _T, _T, _T]
@@ -69,30 +73,40 @@ def mode_of(linear) -> tuple[int, int]:
 
 
 @triton.jit
+def store_mx8(x, q_ptr, s_ptr, HIDDEN_SIZE: tl.constexpr, BLOCK_SIZE: tl.constexpr) -> None:
+    """One bf16 row as a mode 2 input at q_ptr, s_ptr."""
+    groups = tl.arange(0, BLOCK_SIZE // 32)
+    offs = groups[:, None] * 32 + tl.arange(0, 32)[None, :]
+    y = tl.reshape(x.to(tl.float32), (BLOCK_SIZE // 32, 32))
+    raw = tl.maximum(tl.max(tl.abs(y), axis=1) * (1.0 / 448.0), 1e-30)
+    e = ((raw.to(tl.int32, bitcast=True) + 0x7FFFFF) & 0x7F800000) >> 23
+    mult = ((254 - e) << 23).to(tl.float32, bitcast=True)
+    q = tl.maximum(tl.minimum(y * mult[:, None], 448.0), -448.0)
+    tl.store(q_ptr + offs, q.to(tl.float8e4nv, fp_downcast_rounding="rtne"), mask=offs < HIDDEN_SIZE)
+    tl.store(s_ptr + groups, e.to(tl.uint8), mask=groups < HIDDEN_SIZE // 32)
+
+
+@triton.jit
+def rms_norm(x, weight_ptr, cols, mask, eps, HIDDEN_SIZE: tl.constexpr):
+    """RMSNorm of a row, bit-identical to wide_residual._rms_norm_store."""
+    w = tl.load(weight_ptr + cols, mask=mask, other=0.0)
+    x = x.to(w.dtype).to(tl.float32)
+    variance = tldevice.div_rn(
+        tl.sum(x * x, axis=0), tl.full([], HIDDEN_SIZE, tl.float32)
+    )
+    return (x * tldevice.rsqrt(variance + eps) * w.to(tl.float32)).to(w.dtype)
+
+
+@triton.jit
 def _norm_store_hq(
     mix, weight_ptr, out_ptr, q_ptr, s_ptr, t_ptr, row, cols, mask, out_row_stride, eps,
     HIDDEN_SIZE: tl.constexpr, BLOCK_SIZE: tl.constexpr, STORE_NORMED: tl.constexpr, QMODE: tl.constexpr,
 ) -> None:
-    # Same RMSNorm as wide_residual._rms_norm_store (bit-identical rows).
-    w = tl.load(weight_ptr + cols, mask=mask, other=0.0)
-    x = mix.to(w.dtype).to(tl.float32)
-    variance = tldevice.div_rn(
-        tl.sum(x * x, axis=0), tl.full([], HIDDEN_SIZE, tl.float32)
-    )
-    out = (x * tldevice.rsqrt(variance + eps) * w.to(tl.float32)).to(w.dtype)
+    out = rms_norm(mix, weight_ptr, cols, mask, eps, HIDDEN_SIZE)
     if STORE_NORMED:
         tl.store(out_ptr + row * out_row_stride + cols, out, mask=mask)
     if QMODE == 2:
-        groups = tl.arange(0, BLOCK_SIZE // 32)
-        offs = groups[:, None] * 32 + tl.arange(0, 32)[None, :]
-        y = tl.reshape(out.to(tl.float32), (BLOCK_SIZE // 32, 32))
-        raw = tl.maximum(tl.max(tl.abs(y), axis=1) * (1.0 / 448.0), 1e-30)
-        e = ((raw.to(tl.int32, bitcast=True) + 0x7FFFFF) & 0x7F800000) >> 23
-        mult = ((254 - e) << 23).to(tl.float32, bitcast=True)
-        q = tl.maximum(tl.minimum(y * mult[:, None], 448.0), -448.0)
-        tl.store(q_ptr + row * HIDDEN_SIZE + offs, q.to(tl.float8e4nv, fp_downcast_rounding="rtne"),
-                 mask=offs < HIDDEN_SIZE)
-        tl.store(s_ptr + row * (HIDDEN_SIZE // 32) + groups, e.to(tl.uint8), mask=groups < HIDDEN_SIZE // 32)
+        store_mx8(out, q_ptr + row * HIDDEN_SIZE, s_ptr + row * (HIDDEN_SIZE // 32), HIDDEN_SIZE, BLOCK_SIZE)
     if QMODE == 3:
         y = tl.reshape(out.to(tl.float32), (BLOCK_SIZE // 16, 16))
         raw = tl.maximum(tl.max(tl.abs(y), axis=1) * (1.0 / 6.0), 1e-30)
@@ -205,14 +219,58 @@ def _norm_mx8_kernel(
                    HIDDEN_SIZE, BLOCK_SIZE, STORE_NORMED=False, QMODE=2)
 
 
+def new_mx8(x: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """An empty mode 2 input with x's rows and k columns."""
+    t = x.shape[0]
+    return x.new_empty((t, k), dtype=torch.float8_e4m3fn), x.new_empty((t, k // 32), dtype=torch.uint8)
+
+
 def norm_mx8(x: torch.Tensor, weight: torch.Tensor, eps: float) -> tuple[torch.Tensor, torch.Tensor]:
     """RMSNorm of the bf16 rows x [T, K] as a mode 2 Humming input."""
     t, k = x.shape
-    q = x.new_empty((t, k), dtype=torch.float8_e4m3fn)
-    s = x.new_empty((t, k // 32), dtype=torch.uint8)
+    q, s = new_mx8(x, k)
     _norm_mx8_kernel[(t,)](x, weight, q, s, x.stride(0), eps, HIDDEN_SIZE=k,
                            BLOCK_SIZE=triton.next_power_of_2(k), num_warps=4, enable_fp_fusion=False)
     return q, s
+
+
+@triton.jit
+def _layer_norm_mx8_kernel(
+    x_ptr, weight_ptr, bias_ptr, q_ptr, s_ptr, x_row_stride, eps, HIDDEN_SIZE: tl.constexpr, BLOCK_SIZE: tl.constexpr
+) -> None:
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_SIZE)
+    mask = cols < HIDDEN_SIZE
+    x = tl.load(x_ptr + row * x_row_stride + cols, mask=mask, other=0.0)
+    y = x.to(tl.float32)
+    y = tl.where(mask, y - tl.sum(y, axis=0) / HIDDEN_SIZE, 0.0)
+    w = tl.load(weight_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    b = tl.load(bias_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    y = y * tl.math.rsqrt(tl.sum(y * y, axis=0) / HIDDEN_SIZE + eps) * w + b
+    store_mx8(y.to(x.dtype), q_ptr + row * HIDDEN_SIZE, s_ptr + row * (HIDDEN_SIZE // 32), HIDDEN_SIZE, BLOCK_SIZE)
+
+
+def _layer_norm_mx8_impl(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    t, k = x.shape
+    q, s = new_mx8(x, k)
+    _layer_norm_mx8_kernel[(t,)](x, weight, bias, q, s, x.stride(0), eps, HIDDEN_SIZE=k,
+                                 BLOCK_SIZE=triton.next_power_of_2(k), num_warps=4)
+    return q, s
+
+
+direct_register_custom_op(
+    op_name="ml5_layer_norm_mx8", op_func=_layer_norm_mx8_impl, fake_impl=lambda x, weight, bias, eps: new_mx8(x, x.shape[1])
+)
+
+
+def layer_norm_for(linear, norm, x: torch.Tensor):
+    """norm(x), a LayerNorm of bf16 rows, as the input of `linear`: quantized if it takes that for every row count."""
+    if mode_of(linear) != (2, 0) or x.dim() != 2 or norm.bias is None or norm.weight.dtype != x.dtype:
+        return norm(x)
+    q, s = torch.ops.vllm.ml5_layer_norm_mx8(x, norm.weight, norm.bias, norm.eps)
+    return HummingQAct(q, s, x.dtype, x.shape, kMxfp8Dynamic, hq_mode=2)
 
 
 def _hq_outputs(streams: torch.Tensor, weight: torch.Tensor, mode: int, present: bool):

@@ -10,7 +10,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.models.mistral.mistral_large5.nvidia import gated_hq, trunk_fused, trunk_mx8, wide_hq
+from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
+from vllm.models.mistral.mistral_large5.nvidia import gated_hq, mtp_fast, trunk_fused, trunk_mx8, wide_hq
 from vllm.models.mistral.mistral_large5.nvidia.mlp import clamped_relu2_mx8
 
 pytestmark = pytest.mark.skipif(
@@ -28,6 +30,13 @@ def rand(*shape, seed: int, scale: float = 1.0, dtype=torch.bfloat16) -> torch.T
     x = torch.randn(shape, generator=g, device="cuda") * scale
     x[..., :: shape[-1] // 3] *= 20
     return x.to(dtype)
+
+
+def norm_layer(cls: type[torch.nn.Module], seed: int) -> torch.nn.Module:
+    with set_current_vllm_config(VllmConfig()):
+        layer = cls(HIDDEN, eps=1e-5).to("cuda", torch.bfloat16)
+    layer.weight.data = rand(HIDDEN, seed=seed) + 1
+    return layer
 
 
 def twins(n: int, k: int, fp4: bool, seed: int) -> tuple[torch.nn.Module, trunk_fused.TileTwin]:
@@ -345,3 +354,28 @@ def test_gdp_prefill_kernels_match_the_delta_rule(monkeypatch):
         float((q.float().double() * (2.0 ** (s.double() - 127)).repeat_interleave(32, 1) - want).norm() / want.norm()) for q, s in normed
     )
     assert old < 0.035 and new < 1.02 * old, (old, new)  # e4m3 rounding alone is about 0.03
+
+
+def test_quantized_drafter_and_indexer_inputs():
+    """A GEMM on the inputs these kernels quantize against the same GEMM on the bf16 rows of the separate steps. The RMSNorm
+    layer rounds to bf16 before its weight too, the kernels do not."""
+
+    def normed(norm: RMSNorm, x: torch.Tensor) -> torch.Tensor:
+        x = x.float()
+        return (x * (x.square().mean(-1, keepdim=True) + norm.variance_epsilon).rsqrt() * norm.weight.float()).bfloat16()
+
+    rows, other, tap = (rand(ROWS, HIDDEN, seed=i) for i in (1, 2, 3))
+    taps = torch.stack([tap, other], 1)
+    norm_e, norm_h, norm_q = norm_layer(RMSNorm, 1), norm_layer(RMSNorm, 2), norm_layer(LayerNorm, 4)
+    norm_q.bias.data = rand(HIDDEN, seed=5)
+    shifted = rows + 0.5  # a mean to remove
+    query = wide_hq.layer_norm_for(SimpleNamespace(_ml5_hq=(2, 0)), norm_q, shifted)
+    for (q, s), want in (
+        (mtp_fast.fc3_input_mx8(taps, rows), mtp_fast.fc3_input(taps, rows)),
+        (mtp_fast.eagle_input_mx8(rows, norm_e, other, norm_h), torch.cat([normed(norm_e, rows), normed(norm_h, other)], -1)),
+        ((query.data, query.scale), norm_q(shifted)),
+    ):
+        gemm, _ = twins(128, want.shape[1], False, seed=6)
+        got, want = gemm.run_q(q, s.view(torch.int32)).float(), gemm.run(want).float()
+        assert (got - want).norm() < 2e-3 * want.norm()
+    assert torch.equal(wide_hq.layer_norm_for(SimpleNamespace(), norm_q, shifted), norm_q(shifted))

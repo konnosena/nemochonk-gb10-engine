@@ -20,7 +20,7 @@ from tests.gb10.test_drafter_inputs import ROOT, params, pytestmark  # noqa: F40
 
 FLAGS = (
     "GDP_FUSE_IN", "GDP_FUSE_WY", "GDP_FUSE_NORM", "WIDE_S8", "W1_FUSE", "UP_W2_FUSE", "DECAY_BETA_FP4", "ROUTER_MX8",
-    "SMQA_UNION",
+    "SMQA_UNION", "WIDE_HQ_DSA",
 )  # fmt: skip
 PATTERN = "*M-MEM-"
 WIDEST_GRAPH = 384

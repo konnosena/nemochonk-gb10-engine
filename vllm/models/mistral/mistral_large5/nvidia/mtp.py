@@ -72,6 +72,9 @@ _MTP_PRUNE_MIN = int(__import__("os").environ.get("VLLM_ML5_MTP_PRUNE_MIN_TOKENS
 # (mtp_fast.fc3_input); eagle_linear's twin comes from trunk_mx8 (target "mtp_in")
 _MTP_TWIN = __import__("os").environ.get("VLLM_ML5_MTP_TWIN", "1") == "1"
 _MTP_TWIN_MIN = int(__import__("os").environ.get("VLLM_ML5_MTP_TWIN_MIN_TOKENS", "1024"))
+# VLLM_ML5_MTP_HQ=1 (default off): in those calls the kernels that build the inputs of fc_3tap and eagle_linear write the
+# twins' MXFP8 input (mtp_fast.fc3_input_mx8, eagle_input_mx8) instead of bf16 rows
+_MTP_HQ = __import__("os").environ.get("VLLM_ML5_MTP_HQ", "0") == "1"
 
 
 # round 11: VLLM_ML5_MTP_QPRUNE=1 (default; with the row pruning above) -> the drafter attention of a
@@ -572,6 +575,25 @@ class MistralLarge5MTPModel(nn.Module):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
+    def _quantized_input(
+        self, embeds: torch.Tensor, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """The normed [embeds, hidden_states] as the input of eagle_linear's MXFP8 twin, or None: not for this call."""
+        from vllm.models.mistral.mistral_large5.nvidia import mtp_fast, wide_hq
+
+        mode, min_rows = wide_hq.mode_of(self.eagle_linear)
+        rows = (embeds, hidden_states)
+        if (
+            mode != 2
+            or self.norm_e is None
+            or self.norm_h is None
+            or embeds.shape[0] < min_rows
+            or any(t.dim() != 2 or t.dtype != torch.bfloat16 or t.stride(1) != 1 for t in rows)
+        ):
+            return None
+        q, s = mtp_fast.eagle_input_mx8(embeds, self.norm_e, hidden_states, self.norm_h)
+        return q, s.view(torch.int32)
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -583,13 +605,17 @@ class MistralLarge5MTPModel(nn.Module):
         with _rf("mtp.embed_norm_eh"):
             if inputs_embeds is None:
                 inputs_embeds = self.embed_input_ids(input_ids)
-            if self.norm_e is not None:
+            quantized = self._quantized_input(inputs_embeds, hidden_states) if _MTP_HQ else None
+            if quantized is None and self.norm_e is not None:
                 assert self.norm_h is not None
                 inputs_embeds = self.norm_e(inputs_embeds)
                 hidden_states = self.norm_h(hidden_states)
 
         with _rf("mtp.eagle_linear"):
-            x = self.eagle_linear(inputs_embeds, hidden_states)
+            if quantized is not None:
+                x = self.eagle_linear.quant_method._mx8.run_q(*quantized)
+            else:
+                x = self.eagle_linear(inputs_embeds, hidden_states)
         residual: torch.Tensor | None = None
         num_tokens = x.shape[0]
         rows = self._rows_to_keep(num_tokens)
@@ -716,8 +742,12 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
         n = hidden_states.shape[0]
         tw = getattr(self, "_fc3_twin", None)
         if tw is not None and n >= _MTP_TWIN_MIN and hidden_states.stride(1) == 1:
-            from vllm.models.mistral.mistral_large5.nvidia.mtp_fast import fc3_input
+            from vllm.models.mistral.mistral_large5.nvidia import trunk_mx8
+            from vllm.models.mistral.mistral_large5.nvidia.mtp_fast import fc3_input, fc3_input_mx8
 
+            if _MTP_HQ and trunk_mx8._hq_capable(tw):
+                q, s = fc3_input_mx8(self.target_taps[:n], hidden_states)
+                return tw.run_q(q, s.view(torch.int32)) + hidden_states
             return tw.run(fc3_input(self.target_taps[:n], hidden_states)) + hidden_states
         h = hidden_states.float()
         h = (h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + 1e-5)).to(hidden_states.dtype)

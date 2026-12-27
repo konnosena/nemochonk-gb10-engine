@@ -39,6 +39,7 @@ EXTRA_ENV=${EXTRA_ENV:-}                         # space-separated NAME=VALUE fo
 IMAGE=vllm/vllm-omni:nightly-f6e0087788a977e906200deb77e2605f5a9ca5d1@sha256:83ed4af2c538c67cb594874f64ab6eec0dcdde577f084cc99193a55d3d2c8c71
 DRAFTER_FILE=nemochonk-nano-ja-mtp-drafter.safetensors
 DRAFT_VOCAB_FILE=draft_vocab_32k.json
+HEAD_FILE=head_moment.safetensors                # optional, in DRAFTER_DIR (scripts/make_head_moment.py): faster lm_head
 MAXLEN=262144
 MAXSEQS=64
 MAXBATCHED=32768
@@ -70,7 +71,7 @@ NV=$ENGINE_DIR/vllm/models/mistral/mistral_large5/nvidia
 [ -f "$MODEL_DIR/tekken.json" ] || { echo "MODEL_DIR=$MODEL_DIR does not look like the model directory (no tekken.json)"; exit 1; }
 [ -x "$WORK_DIR/venv/bin/vllm" ] || { echo "no venv in WORK_DIR=$WORK_DIR; run scripts/install_gb10.sh first"; exit 1; }
 for so in sw2/_{sw2,sw2p,fpf,fpf6,fpf7,fpf7w}_C.so fidx/_fidx_C.so wyp/_{wyp,wyr,wyf}_C.so tpf/_tpf_C.so \
-  smqa/_smqa_C.so; do
+  smqa/_smqa_C.so lmh/_lmh_C.so; do
   [ -f "$NV/$so" ] || { echo "missing kernel library $so; run csrc_gb10/build.sh"; exit 1; }
 done
 SPEC_ARGS=(); SPEC_ENV=(); DRAFTER_MOUNT=()
@@ -103,6 +104,8 @@ elif [ "$SPEC" = "dflash2" ]; then
     SPEC_ENV+=(-e VLLM_ML5_DRAFT_VOCAB=/draft_vocab.json -e VLLM_DFLASH_DRAFT_VOCAB=1)
   fi
 fi
+HEAD_MOUNT=()
+if [ -f "$DRAFTER_DIR/$HEAD_FILE" ]; then HEAD_MOUNT=(-v "$DRAFTER_DIR/$HEAD_FILE":/$HEAD_FILE:ro); fi
 GEN_ARGS=()
 if [ -n "$MIN_P" ]; then GEN_ARGS=(--override-generation-config "{\"min_p\": $MIN_P}"); fi
 KV_ARGS=()
@@ -117,6 +120,7 @@ ENV_ARGS=(
   -e HUMMING_CACHE_DIR=/work/cache/humming -e TRITON_CACHE_DIR=/work/cache/triton
   # quantization: INT4 trunk (group 32), INT4 lm_head / draft head (group 128), attention + latent kept in MXFP8
   -e VLLM_ML5_ONLINE_INT4=1 -e VLLM_ML5_INT4_LM_HEAD=1 -e VLLM_ML5_INT4_GROUP_SIZE=32
+  -e VLLM_ML5_HEAD_SCREEN=/$HEAD_FILE
   -e VLLM_ML5_INT4_HEAD_GROUP_SIZE=128 -e VLLM_ML5_KEEP_ATTN=1 -e VLLM_ML5_KEEP_LATENT=1
   -e VLLM_DISABLED_KERNELS="$DISABLED_KERNELS"
   # decode-time routed-expert pruning (batches of <= 64 tokens, never fewer than 8 of the 10 experts per token)
@@ -161,7 +165,7 @@ for kv in "${EXTRA[@]}"; do EXTRA_ARGS+=(-e "$kv"); done
 DOCKER_ARGS=(
   --init --name "$CONTAINER" --gpus all --ipc=host --network host
   --ulimit memlock=-1 --ulimit stack=67108864
-  -v "$WORK_DIR":/work -v "$ENGINE_DIR":/work/src:ro -v "$MODEL_DIR":/model:ro "${DRAFTER_MOUNT[@]}"
+  -v "$WORK_DIR":/work -v "$ENGINE_DIR":/work/src:ro -v "$MODEL_DIR":/model:ro "${DRAFTER_MOUNT[@]}" "${HEAD_MOUNT[@]}"
   "${ENV_ARGS[@]}" "${SPEC_ENV[@]}" "${EXTRA_ARGS[@]}"
   --entrypoint /work/src/scripts/container_serve.sh
 )

@@ -506,6 +506,7 @@ int fpf_version() { return 4; }
 #else
 int fpf_version() { return 1; }
 #endif
+int fpf_abi() { return 2; }  // counts changes of the launch signature
 int fpf_bm() { return BM; }
 
 int fpf_launch(const void* x, int ldx, int topk, const void* sorted_ids, const void* expert_ids, const void* ntp,

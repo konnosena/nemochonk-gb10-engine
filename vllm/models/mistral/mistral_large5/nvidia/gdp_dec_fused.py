@@ -14,33 +14,26 @@ about 15 kernels per layer.
 Here one kernel per (sequence, value head, value block) does all of it: it computes the log decay and the betas
 with the arithmetic of the torch ops (libdevice expf / log1p, IEEE division: `-exp(A_log) * softplus(decay +
 dt_bias)` clamped at the lower bound, `1 / (1 + exp(-x))`), and runs FLA's recurrence on the token's three
-Householder steps with FLA's own expressions and tile shape (BK = 128, BV = 32, one warp; L2 norm of q and k in
+Householder steps with FLA's own expressions (BK = 128, one warp; L2 norm of q and k in
 the kernel, decay applied on the first step only, q read on the last step only), storing the state once per token
 into the token's slot. With RECORD, a window may have more tokens than SLOTS: those store no state but their gates in
-`OverflowStates`, which holds their q | k | v (`mixed_qkv`) as well. Meant to be bit-identical to the FLA path (checked by bench/t_gdpdec.py).
+`OverflowStates`, which holds their q | k | v (`mixed_qkv`) as well. With KEEP_UPDATES, only the first token of a
+speculative window stores its state (replayed_states.py). Meant to be bit-identical to the FLA path (checked by bench/t_gdpdec.py).
 """
 
 import os
 
 import torch
 
+from vllm.model_executor.layers.mamba.replayed_states import (
+    ENABLED as REPLAY,
+    VALUE_BLOCK,
+    apply_update,
+    replay_update,
+)
 from vllm.triton_utils import tl, tldevice, triton
 
-ENABLED = os.environ.get("VLLM_ML5_GDP_DEC_FUSED", "0").lower() in ("1", "true")
-
-
-@triton.jit
-def apply_update(
-    b_h, row, i_h, j, b_beta, o_v,
-    H: tl.constexpr, K: tl.constexpr, V: tl.constexpr, NH: tl.constexpr,
-):
-    """Householder step j on the state rows o_v of head i_h. The token's q | k | v start at `row`."""
-    b_k = tl.load(row + H * K + (i_h * NH + j) * K + tl.arange(0, K)).to(tl.float32)
-    b_v = tl.load(row + H * K + H * NH * K + (i_h * NH + j) * V + o_v).to(tl.float32)
-    b_k = b_k / tl.sqrt(tl.sum(b_k * b_k) + 1e-6)
-    b_v -= tl.sum(b_h * b_k[None, :], 1)
-    b_v *= b_beta
-    return b_h + b_v[:, None] * b_k[None, :]
+ENABLED = REPLAY or os.environ.get("VLLM_ML5_GDP_DEC_FUSED", "0").lower() in ("1", "true")
 
 
 @triton.jit(do_not_specialize=["N"])
@@ -49,6 +42,7 @@ def _gdp_dec_kernel(
     h0, s_h0, o, s_o, cu, idx, s_idx_n, s_idx_t, nacc, scale, N, gates,
     H: tl.constexpr, K: tl.constexpr, V: tl.constexpr, NH: tl.constexpr, BV: tl.constexpr,
     HAS_LB: tl.constexpr, IS_SPEC: tl.constexpr, SLOTS: tl.constexpr, RECORD: tl.constexpr,
+    KEEP_UPDATES: tl.constexpr,
 ):
     i_v, i_nh = tl.program_id(0), tl.program_id(1)
     i_n, i_h = i_nh // H, i_nh % H
@@ -61,7 +55,11 @@ def _gdp_dec_kernel(
         i_t0 = tl.load(nacc + i_n).to(tl.int64) - 1
     else:
         i_t0 = 0
-    state_idx = tl.load(idx + i_n * s_idx_n + i_t0 * s_idx_t).to(tl.int64)
+    slots = idx + i_n * s_idx_n
+    if KEEP_UPDATES:
+        state_idx = tl.load(slots).to(tl.int64)
+    else:
+        state_idx = tl.load(slots + i_t0 * s_idx_t).to(tl.int64)
     if state_idx <= 0:
         return
     o_k = tl.arange(0, K)
@@ -69,6 +67,11 @@ def _gdp_dec_kernel(
     p_h = h0 + i_h * V * K + o_v[:, None] * K + o_k[None, :]
     b_h = tl.zeros([BV, K], dtype=tl.float32)
     b_h += tl.load(p_h + state_idx * s_h0).to(tl.float32)
+    updates = h0 + (i_h * V + i_v * BV) * K
+    if KEEP_UPDATES:
+        for t in range(1, i_t0 + 1):
+            slot = tl.load(slots + t * s_idx_t).to(tl.int64)
+            b_h = replay_update(b_h, updates + slot * s_h0, K, NH, BV)
     neg_a = -tldevice.exp(tl.load(a_log + i_h).to(tl.float32))
     dtb = tl.load(dt_bias + i_h).to(tl.float32)
     for t in range(0, T):
@@ -87,18 +90,29 @@ def _gdp_dec_kernel(
         gate = gates + (tok * H + i_h) * (1 + NH)
         if RECORD and i_v == 0:
             tl.store(gate, b_g)
+        slot = tl.zeros([], dtype=tl.int64)
+        if t < SLOTS:
+            slot = tl.load(slots + t * s_idx_t).to(tl.int64)
+        update = updates + slot * s_h0
+        keep_update = KEEP_UPDATES and t > 0 and slot > 0
+        if keep_update:
+            tl.store(update + NH * (K + BV), b_g)
         for j in tl.static_range(NH):
             z = tl.load(bl + tok * s_bl + i_h * NH + j).to(tl.float32)
             b_beta = tl.math.div_rn(1.0, 1.0 + tldevice.exp(-z))
-            b_h = apply_update(b_h, row, i_h, j, b_beta, o_v, H, K, V, NH)
+            b_k = tl.load(row + H * K + (i_h * NH + j) * K + o_k).to(tl.float32)
+            b_v = tl.load(row + H * K + H * NH * K + (i_h * NH + j) * V + o_v).to(tl.float32)
+            b_h = apply_update(b_h, b_k, b_v, b_beta)
             if RECORD and i_v == 0:
                 tl.store(gate + 1 + j, b_beta)
+            if keep_update:
+                tl.store(update + j * K + o_k, b_k)
+                tl.store(update + NH * K + j * BV + tl.arange(0, BV), b_v)
+                tl.store(update + NH * (K + BV) + 1 + j, b_beta)
         b_o = tl.sum(b_h * b_q[None, :], 1)
         tl.store(o + tok * s_o + i_h * V + o_v, b_o.to(o.dtype.element_ty))
-        if not RECORD or t < SLOTS:
-            final_idx = tl.load(idx + i_n * s_idx_n + t * s_idx_t).to(tl.int64)
-            if final_idx > 0:
-                tl.store(p_h + final_idx * s_h0, b_h.to(h0.dtype.element_ty))
+        if slot > 0 and not keep_update:
+            tl.store(p_h + slot * s_h0, b_h.to(h0.dtype.element_ty))
 
 
 def gdp_decode_fused(
@@ -129,8 +143,9 @@ def gdp_decode_fused(
     assert mixed_qkv.stride(1) == 1 and decay.stride(1) == 1
     assert beta_logits.stride(2) == 1 and beta_logits.stride(1) == NH
     assert output.stride(2) == 1 and output.stride(1) == V
+    assert not REPLAY or ssm_state.dtype == torch.float32
     assert ssm_state.stride(3) == 1 and ssm_state.stride(2) == K and ssm_state.stride(1) == V * K
-    BV = 32
+    BV = VALUE_BLOCK
     _gdp_dec_kernel[(triton.cdiv(V, BV), N * H)](
         mixed_qkv, mixed_qkv.stride(0), decay, decay.stride(0), beta_logits, beta_logits.stride(0),
         a_log, dt_bias, float(lower_bound) if lower_bound is not None else 0.0,
@@ -141,5 +156,6 @@ def gdp_decode_fused(
         H=H, K=K, V=V, NH=NH, BV=BV, HAS_LB=lower_bound is not None, IS_SPEC=num_accepted_tokens is not None,
         SLOTS=state_indices.shape[1] if state_indices.dim() > 1 else 1,
         RECORD=gates is not None,
+        KEEP_UPDATES=REPLAY and num_accepted_tokens is not None,
         num_warps=1, num_stages=3,
     )

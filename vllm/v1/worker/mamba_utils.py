@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import dataclasses
+from collections.abc import Callable
 from typing import Any, cast
 
 import torch
@@ -593,6 +594,7 @@ def precopy_mamba_align_fused_kernel(
     # TEMPORAL_TILES: see postprocess_mamba_fused_kernel. Default 1 preserves
     # the 2D-grid contract; > 1 requires a 3D grid.
     TEMPORAL_TILES: tl.constexpr = 1,
+    SKIP_TEMPORAL_STATE_COPY: tl.constexpr = False,
 ):
     """Pre-copy mamba state across block boundaries.
 
@@ -628,6 +630,9 @@ def precopy_mamba_align_fused_kernel(
         return
 
     token_bias = tl.load(token_bias_ptr + req_idx)
+    if SKIP_TEMPORAL_STATE_COPY:
+        if tl.load(state_conv_widths_ptr + state_idx) == 0:
+            return
     if ZERO_TEMPORAL_TOKEN_BIAS:
         conv_width = tl.load(state_conv_widths_ptr + state_idx)
         token_bias = tl.where(conv_width > 0, token_bias, 0)
@@ -806,6 +811,8 @@ class MambaSpecDecodeGPUContext:
     # Persistent all-layer ReplaySSM descriptors, populated with the cache
     # addresses on first real forward. None without ReplaySSM trackers.
     replayssm: ReplaySSMModelContext | None = None
+    # Copies the recurrent states in place of the fused kernels.
+    copy_replayed_states: Callable[..., None] | None = None
 
     @classmethod
     def create(
@@ -1181,8 +1188,14 @@ class MambaSpecDecodeGPUContext:
         """
         if num_reqs == 0 or not self.is_initialized:
             return
+        replayed = self.copy_replayed_states
+        if replayed is not None:
+            replayed(
+                self, idx_mapping, src_col_gpu, token_bias_gpu, dst_col=state_idx_gpu
+            )
         total_states = self.num_states
-        grid = (num_reqs, total_states, _TEMPORAL_TILES)
+        tiles = _TEMPORAL_TILES if replayed is None else 1
+        grid = (num_reqs, total_states, tiles)
         precopy_mamba_align_fused_kernel[grid](
             state_idx_gpu,
             src_col_gpu,
@@ -1203,7 +1216,8 @@ class MambaSpecDecodeGPUContext:
             CONV_STATE_DIM_FIRST=is_conv_state_dim_first(),
             HAS_IDX_MAPPING=idx_mapping is not None,
             ZERO_TEMPORAL_TOKEN_BIAS=self.replayssm is not None,
-            TEMPORAL_TILES=_TEMPORAL_TILES,
+            TEMPORAL_TILES=tiles,
+            SKIP_TEMPORAL_STATE_COPY=replayed is not None,
         )
 
     def run_fused_postprocess_align(
@@ -1232,8 +1246,18 @@ class MambaSpecDecodeGPUContext:
         accepted_snapshot = self.num_accepted_tokens_snapshot
         accepted_snapshot.copy_(num_accepted_tokens_gpu)
 
+        replayed = self.copy_replayed_states
+        if replayed is not None:
+            replayed(
+                self,
+                idx_mapping,
+                state_idx_gpu,
+                accepted_snapshot,
+                num_computed=new_num_computed_tokens_gpu,
+            )
         total_states = self.num_states
-        grid = (num_reqs, total_states, _TEMPORAL_TILES)
+        tiles = _TEMPORAL_TILES if replayed is None else 1
+        grid = (num_reqs, total_states, tiles)
         postprocess_mamba_fused_kernel[grid](
             accepted_snapshot,
             state_idx_gpu,
@@ -1258,6 +1282,7 @@ class MambaSpecDecodeGPUContext:
             CONV_STATE_DIM_FIRST=is_conv_state_dim_first(),
             HAS_IDX_MAPPING=True,
             PRECOMPUTED_NEW_COMPUTED=True,
-            SKIP_TEMPORAL_STATE_COPY=self.replayssm is not None,
-            TEMPORAL_TILES=_TEMPORAL_TILES,
+            SKIP_TEMPORAL_STATE_COPY=self.replayssm is not None
+            or replayed is not None,
+            TEMPORAL_TILES=tiles,
         )

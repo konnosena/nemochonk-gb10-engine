@@ -25,10 +25,13 @@ from tests.gb10.test_dflash2_rollback import (
 )
 from tests.gb10.tiny_nemochonk import write_target
 from vllm import LLM, SamplingParams
+from vllm.model_executor.layers.mamba import overflow_states
 from vllm.model_executor.layers.mamba.overflow_states import (
     OverflowCommitter,
     OverflowStates,
 )
+from vllm.model_executor.layers.mamba.replayed_states import ReplayedStateCopies
+from vllm.models.mistral.mistral_large5.nvidia import gdp_dec_fused
 from vllm.models.mistral.mistral_large5.nvidia.gdp import MistralGDPAttention
 from vllm.models.mistral.mistral_large5.nvidia.gdp_dec_fused import gdp_decode_fused
 from vllm.sampling_params import StructuredOutputsParams
@@ -416,11 +419,21 @@ def decode(states, cache, slots, window_lens, gates) -> None:
         ((32,), (32,)),
     ],
 )
-def test_commit_leaves_the_state_of_the_last_accepted_token(window_lens, accepted):
+@pytest.mark.parametrize("replay", [False, True])
+def test_commit_leaves_the_state_of_the_last_accepted_token(
+    window_lens, accepted, replay, monkeypatch
+):
     """The state that the token stores when it has a slot, but for the rounding of
     float32. Two layers of different cache groups; a window of 0 tokens is a row that
     verifies nothing."""
-    layers = [SimpleNamespace(overflow_states=make_overflow_states()) for _ in "ab"]
+    layers = [
+        SimpleNamespace(
+            overflow_states=make_overflow_states(),
+            num_householder=NUM_HOUSEHOLDER,
+            get_state_shape=lambda: (CONV_SHAPE, RECURRENT_SHAPE),
+        )
+        for _ in "ab"
+    ]
     num_rows, max_window = len(window_lens), max(window_lens)
     rows = [row for row, n in enumerate(window_lens) if n > 0]
     windows = [rows.index(row) + 1 if row in rows else 0 for row in range(num_rows)]
@@ -442,7 +455,10 @@ def test_commit_leaves_the_state_of_the_last_accepted_token(window_lens, accepte
         every_slots = every_slots.view(-1, max_window)
         every[every_slots[:, 0]] = recurrent[slots[layer, rows, 0]]
         lens = [window_lens[row] for row in rows]
+        monkeypatch.setattr(gdp_dec_fused, "REPLAY", False)
         decode(states, every, every_slots, lens, None)
+        monkeypatch.setattr(gdp_dec_fused, "REPLAY", replay)
+        monkeypatch.setattr(overflow_states, "REPLAY", replay)
         decode(states, recurrent, slots[layer, rows], lens, states.gates)
         for window, row in enumerate(rows):
             shift = max(accepted[row] - NUM_SLOTS, 0)
@@ -461,16 +477,24 @@ def test_commit_leaves_the_state_of_the_last_accepted_token(window_lens, accepte
         state_inner_sizes=on_gpu([CONV_DIM, math.prod(RECURRENT_SHAPE)] * 2, torch.int64),
         state_conv_widths=on_gpu([CONV_SHAPE[0], 0] * 2),
         state_group_indices=on_gpu([0, 0, 1, 1]),
+        block_table_ptrs=on_gpu([group.data_ptr() for group in slots], torch.int64),
+        block_table_stride_req=slots.stride(1),
     )
     first_tokens = [sum(window_lens[:row]) for row in range(num_rows)]
     in_slots = OverflowCommitter(ctx, layers, NUM_SLOTS).commit(
         on_gpu(windows), on_gpu(first_tokens), on_gpu(accepted), max_window
     )
     assert in_slots.tolist() == [min(n, NUM_SLOTS) for n in accepted]
+    last_slots = in_slots - 1
+    if replay:
+        last_slots = torch.full_like(in_slots, NUM_SLOTS - 1)
+        copy_states = ReplayedStateCopies(layers)
+        rows = on_gpu(range(num_rows))
+        copy_states(ctx, rows, 0 * rows, in_slots - 1, dst_col=last_slots)
     for layer, row, inputs, state in expected:
         conv = cache[slots[layer, row, 0], layer, : conv_size // 4]
         assert torch.equal(conv.view(torch.bfloat16), inputs.flatten())
-        slot = slots[layer, row, in_slots[row] - 1]
+        slot = slots[layer, row, last_slots[row]]
         committed = cache[slot, layer, conv_size // 4 :]
         torch.testing.assert_close(committed, state.flatten(), rtol=0, atol=1e-6)
 

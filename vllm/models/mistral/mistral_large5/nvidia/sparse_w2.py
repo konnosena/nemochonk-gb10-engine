@@ -151,7 +151,6 @@ def ksplit_for(m: int) -> int:
 
 
 # ------------------------------------------------------------------ load-time layout
-@torch.no_grad()
 def is_packed(Sc: torch.Tensor) -> bool:
     return Sc.shape[-1] == N_OUT // 2
 
@@ -168,6 +167,7 @@ def unpack_scales(Sc: torch.Tensor) -> torch.Tensor:
     return torch.cat((Sc & 0xF, Sc >> 4), dim=-1) | 0x70
 
 
+@torch.no_grad()
 def to_kmajor(w2: torch.Tensor, w2_scale: torch.Tensor, chunk: int = 32):
     """[E, N, K/2] codes + [E, N, K/32] scales -> [E, K, N/2] codes + [E, K/32, N] scales
     ([E, K/32, N/2] with SW2_SCALE4)."""
@@ -229,6 +229,12 @@ def install(layer, W: torch.Tensor, Sc: torch.Tensor) -> None:
         else:
             _libp()
     if _installed["layers"] == 0:
+        if FUSED_PF:
+            _libf()
+        if FUSED_V6:
+            _libf6()
+        for bm in {v7_bm(1), v7_bm(1 << 30)} if FUSED_V7 else ():
+            _libf7(bm)
         warmup_dense(W, Sc)
         if A8:
             warmup_a8(W, Sc)
@@ -411,11 +417,18 @@ def _libp():
     return _LIBP
 
 
+def _load_fpf(name: str) -> ctypes.CDLL:
+    path = os.path.join(os.path.dirname(__file__), "sw2", name)
+    lib = ctypes.CDLL(path)
+    if not hasattr(lib, "fpf_abi") or lib.fpf_abi() != 2:
+        raise RuntimeError(f"{path} does not fit this version: run csrc_gb10/build.sh")
+    return lib
+
+
 def _libf():
     global _LIBF
     if _LIBF is None:
-        path = os.path.join(os.path.dirname(__file__), "sw2", "_fpf4_C.so" if FUSED_X4 else "_fpf_C.so")
-        lib = ctypes.CDLL(path)
+        lib = _load_fpf("_fpf4_C.so" if FUSED_X4 else "_fpf_C.so")
         vp, i, f = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
         lib.fpf_launch.argtypes = [vp, i, i] + [vp] * 7 + [i, vp, i, i, f, i, vp, vp]
         lib.fpf_launch.restype = i
@@ -427,7 +440,7 @@ def _libf():
 def _libf6():
     global _LIBF6
     if _LIBF6 is None:
-        lib = ctypes.CDLL(os.path.join(os.path.dirname(__file__), "sw2", "_fpf6_C.so"))
+        lib = _load_fpf("_fpf6_C.so")
         vp, i, f = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
         lib.fpf6_launch.argtypes = [i, vp, i, i] + [vp] * 7 + [i, i, vp, i, i, f, i, vp]
         lib.fpf6_launch.restype = i
@@ -439,7 +452,7 @@ def _libf6():
 
 @functools.cache
 def _libf7(bm: int):
-    lib = ctypes.CDLL(os.path.join(os.path.dirname(__file__), "sw2", _V7_LIBS[bm]))
+    lib = _load_fpf(_V7_LIBS[bm])
     vp, i, f = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
     if bm == 64:
         lib.fpf7_xprep.argtypes = [vp, i, i, i, i, vp, vp, vp, vp, i, vp]

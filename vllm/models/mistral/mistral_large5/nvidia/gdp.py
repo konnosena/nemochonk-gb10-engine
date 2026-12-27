@@ -34,6 +34,7 @@ from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     RowParallelLinear,
 )
+from vllm.model_executor.layers.mamba import replayed_states
 from vllm.model_executor.layers.mamba.abstract import (
     get_mamba_prefill_checkpoint_alignment,
 )
@@ -763,10 +764,11 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         )
         # Decodes are windows of one token, speculative ones of 1 + num_spec,
         # verified with a state slot per token as vLLM's other linear-attention
-        # mixers do. FLA's recurrent kernel runs the widths Cake doesn't.
+        # mixers do. FLA's recurrent kernel runs the widths Cake doesn't. Only
+        # gdp_dec_fused.py reads windows that keep updates (replayed_states.py).
         self.cake_windows = {
             width
-            for width in {1, 1 + self.num_spec}
+            for width in ({1} if replayed_states.ENABLED else {1, 1 + self.num_spec})
             if self._cake_supports_windows(width)
         }
         self.vllm_config = vllm_config

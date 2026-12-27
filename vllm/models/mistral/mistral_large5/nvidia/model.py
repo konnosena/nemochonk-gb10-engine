@@ -106,7 +106,7 @@ from vllm.models.mistral.mistral_large5.nvidia.sp_residual import (
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
     MistralSparseMQAAttention,
 )
-from vllm.models.mistral.mistral_large5.nvidia import trunk_fused, wide_hq as _hq
+from vllm.models.mistral.mistral_large5.nvidia import lm_head_screen, trunk_fused, wide_hq as _hq
 
 from vllm.models.mistral.mistral_large5.nvidia.wide_residual import (
     WideRead,
@@ -1403,12 +1403,14 @@ class MistralLarge5ForCausalLM(
         path = os.environ.get("VLLM_ML5_DRAFT_VOCAB", "")
         if not path:
             return
-        if getattr(self, "logits_int4", None) is None:
+        if self.logits_int4 is None and self.lm_head_moment is None:
             logger.warning("VLLM_ML5_DRAFT_VOCAB ignored: needs the INT4 lm_head")
             return
         ids = sorted({int(x) for x in json.load(open(path))})
         self._draft_vocab_ids_cpu = torch.tensor(ids, dtype=torch.long)
         self.draft_vocab_ids = self._draft_vocab_ids_cpu.to(current_platform.device_type)
+        if self.lm_head_moment is not None:
+            return  # _add_rotated_heads
         self.logits_int4_draft = ReplicatedLinear(
             config.hidden_size,
             len(ids),
@@ -1438,6 +1440,10 @@ class MistralLarge5ForCausalLM(
         self.logits_mxfp8 = None
         self.logits_nvfp4 = None
         self.logits_int4 = None
+        self.screened_logits = None
+        self.lm_head_moment = lm_head_screen.load_moment()
+        if self.lm_head_moment is not None:
+            return  # _add_rotated_heads
         use_int4 = int4_lm_head_enabled()
         use_nvfp4 = (not use_int4) and nvfp4_lm_head_enabled()
         use_mxfp8 = (not use_int4) and (not use_nvfp4) and mxfp8_lm_head_enabled()
@@ -1470,6 +1476,20 @@ class MistralLarge5ForCausalLM(
             "lm_head logits via %s GEMM",
             "INT4 W4A16" if use_int4 else ("NVFP4 W4A16" if use_nvfp4 else "MXFP8"),
         )
+
+    def _add_rotated_heads(self, weight: torch.Tensor) -> None:
+        """(VLLM_ML5_HEAD_SCREEN) One lm_head for screened and for full logits, and one for
+        the draft vocabulary."""
+        head = lm_head_screen.RotatedHead(weight, *self.lm_head_moment)
+        self.screened_logits = head.screened
+        self.lm_head._mxfp8_head = (lambda hidden: (head.full(hidden), None),)
+        if self.draft_vocab_ids is not None:
+            rows = weight[self._draft_vocab_ids_cpu.to(weight.device)]
+            draft = lm_head_screen.RotatedHead(rows, *self.lm_head_moment)
+            self.logits_int4_draft = lambda hidden: (
+                draft.screened(hidden, [lm_head_screen.DRAFT_CUT] * len(hidden)),
+                None,
+            )
 
     def _packed_weights_mapper(self) -> WeightsMapper:
         stacked: dict[str, tuple[str, int | str]] = {}
@@ -1526,14 +1546,15 @@ class MistralLarge5ForCausalLM(
         ) -> Iterable[tuple[str, torch.Tensor]]:
             for name, tensor in weights:
                 yield name, tensor
-                if (
-                    dup_name is not None
-                    and map_ml5_weight_name(name, sublayer_blocks) == "lm_head.weight"
-                ):
+                if map_ml5_weight_name(name, sublayer_blocks) != "lm_head.weight":
+                    continue
+                if dup_name is not None:
                     yield dup_name, tensor
-                    if getattr(self, "logits_int4_draft", None) is not None:
-                        rows = self._draft_vocab_ids_cpu.to(tensor.device)
-                        yield "__logits_int4_draft__.weight", tensor.index_select(0, rows).contiguous()
+                if self.lm_head_moment is not None:
+                    self._add_rotated_heads(tensor)
+                elif getattr(self, "logits_int4_draft", None) is not None:
+                    rows = self._draft_vocab_ids_cpu.to(tensor.device)
+                    yield "__logits_int4_draft__.weight", tensor.index_select(0, rows).contiguous()
 
         return prepare_ml5_weights(
             self,

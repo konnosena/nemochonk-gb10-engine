@@ -508,6 +508,7 @@ int launch_t(const Args& a, int nsm, cudaStream_t st) {
 
 extern "C" {
 
+int fpf_abi() { return 2; }  // counts changes of the launch signature
 int fpf7_bm() { return BM; }  // slots per align block
 
 // size of the scratch buffer for a device with nslots SMs

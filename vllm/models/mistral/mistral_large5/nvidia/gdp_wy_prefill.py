@@ -206,6 +206,7 @@ def conv_state_update(x: torch.Tensor, conv_state: torch.Tensor, state_indices: 
     """x [T, dim] raw conv inputs (unit column stride), conv_state [rows, dim, >= 3]. Run after the prefill
     kernels (they read the old states)."""
     N = cu_seqlens.numel() - 1
+    assert state_indices.is_contiguous()
     dim = x.shape[1]
     has = has_initial_state.view(torch.uint8) if has_initial_state.dtype == torch.bool else has_initial_state
     if N > 0:
@@ -1100,6 +1101,7 @@ def gdp_wy_prefill(
     bv = bv or _BV
     assert decay.stride(-1) == 1 and beta_logits.stride(-1) == 1 and beta_logits.stride(-2) == NH
     assert out.stride(-1) == 1 and out.stride(-2) == V
+    assert state_indices.is_contiguous()
     if N <= 0 or T == 0:
         return out
     if ckpt_chunks is not None:

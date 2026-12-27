@@ -456,10 +456,10 @@ class MistralLatentMoE(nn.Module):
             routed_input = gather_routed(routed_input)
         else:
             if router_input is None:
-                router_logits = trunk_fused.router_logits(self, down_proj_input)
+                router_logits, routed_input = trunk_fused.router_and_latent(self, down_proj_input)
             else:
                 router_logits, _ = self.gate(router_input)
-            routed_input, _ = self.routed_expert_down_proj(down_proj_input)
+                routed_input, _ = self.routed_expert_down_proj(down_proj_input)
         routed_output = self.experts(routed_input, router_logits)
         if scatter is not None:
             routed_output = scatter(routed_output)

@@ -20,8 +20,8 @@ side by side (K = latent + intermediate), so their sum is accumulated in FP32 an
 instead of two. The latent RMSNorm writes the GEMM's MXFP8 input. Needs VLLM_ML5_RELU2_MX8=1 and VLLM_ML5_WIDE_DEFER=1.
 
 VLLM_ML5_DECAY_BETA_FP4=1 (default off): the GDP decay / beta projection reads the NVFP4 rows the input projection reads,
-with its weight as a sum of two NVFP4 terms. VLLM_ML5_ROUTER_MX8=1 (default off): the router reads the latent
-down-projection's MXFP8 rows, with an MXFP8 weight and FP32 logits. Each was the only reader of a BF16 copy of the normed
+with its weight as a sum of two NVFP4 terms. VLLM_ML5_ROUTER_MX8=1 (default off): the router and the latent
+down-projection run as one GEMM on the latter's MXFP8 rows, with an MXFP8 router weight and FP32 logits. Each was the only reader of a BF16 copy of the normed
 rows, which prefill then no longer writes.
 
 VLLM_ML5_WIDE_S8=1 (default off, wide_hq.py): the residual streams stay in INT8 between the blocks, the GDP output
@@ -76,6 +76,7 @@ def _lib():
         vp, i, f, ll = ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_longlong
         gemm = [i, vp, vp, vp, i, vp, f, i, i]  # fp4, a, a scales, weight tiles, k bytes, row / global scale, M, N
         lib.tpf_gemm_plain.argtypes = [*gemm, vp, vp, vp, i, vp, ll, i, vp]
+        lib.tpf_gemm_split.argtypes = [vp, vp, vp, i, i, i, i, vp, vp, vp]
         lib.tpf_gemm_relu2.argtypes = [*gemm, vp, vp, f, vp]
         lib.tpf_gemm_gdp.argtypes = [
             *gemm, vp, ll, i, i, vp, ll, vp, ll, ll, ll, vp, vp, vp, i, vp, vp, vp, f, vp]
@@ -353,37 +354,54 @@ def moe_outputs(moe, routed, x) -> tuple[torch.Tensor, torch.Tensor] | None:
 
 # ---- router and decay / beta projection on the quantized rows
 
-_GATE_TILES: dict[int, TileTwin] = {}
+_ROUTER_TILES: dict[int, torch.Tensor] = {}  # the down-projections' weight tiles, then the gates', by _MOES index
 _GDPS: list = []
 _DECAY_BETA_TILES: dict[int, tuple[TileTwin, TileTwin]] = {}
 
 
 def takes_router(moe) -> bool:
-    """Whether the router of this MistralLatentMoE reads the down-projection's input (router_logits)."""
+    """Whether the router of this MistralLatentMoE reads the down-projection's input (router_and_latent)."""
     return ROUTER and getattr(moe.routed_expert_down_proj, "_ml5_hq", (0, 0))[0] == 2
 
 
-def _router_impl(x: torch.Tensor, q: torch.Tensor, s: torch.Tensor, key: int, n: int) -> torch.Tensor:
-    from vllm.models.mistral.mistral_large5.nvidia import trunk_mx8
+def split_gemm(tiles: torch.Tensor, q: torch.Tensor, s: torch.Tensor, n0: int, n1: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """The BF16 output of the first n0 columns' MXFP8 weight tiles and the FP32 output of the n1 columns after them."""
+    rows, k = q.shape
+    out0 = torch.empty((rows, n0), dtype=torch.bfloat16, device=q.device)
+    out1 = torch.empty((rows, n1), dtype=torch.float32, device=q.device)
+    rc = _lib().tpf_gemm_split(
+        q.data_ptr(), s.data_ptr(), tiles.data_ptr(), k, rows, n0 + n1, n0, out0.data_ptr(), out1.data_ptr(), _stream(q))
+    _check(rc, "tpf_gemm_split")
+    return out0, out1
 
-    gate = _MOES[key].gate
+
+def _router_impl(
+    x: torch.Tensor, q: torch.Tensor, s: torch.Tensor, key: int, experts: int, latent: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    from vllm.models.mistral.mistral_large5.nvidia import trunk_mx8, wide_hq
+
+    gate, down = _MOES[key].gate, _MOES[key].routed_expert_down_proj
     if x.shape[0] < MIN_TOKENS:
-        return gate(x)[0]
-    if (tiles := _GATE_TILES.get(key)) is None:
-        tiles = _GATE_TILES[key] = TileTwin(*trunk_mx8.quantize_mxfp8_rows(gate.weight.data.bfloat16(), x.device))
-    return _gemm(tiles, q, s, dtype=torch.float32)
+        quantized = wide_hq.HummingQAct(q, s, x.dtype, x.shape, wide_hq.kMxfp8Dynamic, normed=x, hq_mode=2)
+        return gate(x)[0], down(quantized)[0]
+    if (tiles := _ROUTER_TILES.get(key)) is None:
+        router = TileTwin(*trunk_mx8.quantize_mxfp8_rows(gate.weight.data.bfloat16(), x.device))
+        tiles = _ROUTER_TILES[key] = torch.cat([TileTwin.from_humming(down).tiles, router.tiles])
+    routed_input, logits = split_gemm(tiles, q, s, latent, experts)
+    return logits, routed_input
 
 
-def _router_fake(x, q, s, key, n):
-    return x.new_empty((x.shape[0], n), dtype=torch.float32)
+def _router_fake(x, q, s, key, experts, latent):
+    return x.new_empty((x.shape[0], experts), dtype=torch.float32), x.new_empty((x.shape[0], latent))
 
 
 direct_register_custom_op(op_name="ml5_router_mx8", op_func=_router_impl, fake_impl=_router_fake)
 
 
-def router_logits(moe, x) -> torch.Tensor:
-    """The FP32 logits of moe.gate from the down-projection's quantized input."""
-    return torch.ops.vllm.ml5_router_mx8(x.normed, x.data, x.scale, moe.fused_key, moe.gate.weight.shape[0])
+def router_and_latent(moe, x) -> tuple[torch.Tensor, torch.Tensor]:
+    """The FP32 logits of moe.gate and the down-projection's output from the latter's quantized input."""
+    return torch.ops.vllm.ml5_router_mx8(
+        x.normed, x.data, x.scale, moe.fused_key, moe.gate.weight.shape[0], moe.routed_expert_down_proj.output_size)
 
 
 def register_gdp(gdp) -> int:

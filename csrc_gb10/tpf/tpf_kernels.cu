@@ -115,6 +115,17 @@ int tpf_gemm_plain(int fp4, const void* a0, const void* as0, const void* b0, int
   return fp4 ? launch<true>(p, rows, N, e, stream) : launch<false>(p, rows, N, e, stream);
 }
 
+// two GEMMs of one MXFP8 input whose weight tiles lie behind each other: N0 BF16 columns to out0, the other N - N0 in FP32
+// to out1
+int tpf_gemm_split(const void* a, const void* as, const void* b, int KB, int rows, int N, int N0, void* out0, void* out1,
+                   void* stream) {
+  if (N0 % BN != 0) return 1;
+  EpiSplit e;
+  e.first = EpiPlain{{}, static_cast<__nv_bfloat16*>(out0), N0, rows, N0};
+  e.second = EpiFp32{{}, static_cast<float*>(out1), N - N0, rows, N - N0};
+  return launch<false>(operands({a, as, b, KB}, {}, nullptr, 1.f), rows, N, e, stream);
+}
+
 int tpf_gemm_relu2(int fp4, const void* a0, const void* as0, const void* b, int KB, const void* ts, float gs, int rows,
                    int N, void* q, void* qs, float clamp, void* stream) {
   const Operands p = operands({a0, as0, b, KB}, {}, ts, gs);

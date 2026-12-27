@@ -127,9 +127,9 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 | `WORK_DIR` | `~/nemochonk-gb10` | venv, caches and logs |
 | `PORT` | `8080` | API port |
 | `HOST` | `127.0.0.1` | Bind address. `0.0.0.0` accepts clients from the network; the API has no authentication, so use it only on a trusted network. |
-| `SPEC` | `1` | `0` turns speculative decoding off (no drafter needed). `dflash2` uses a DFlash2 block drafter instead of the MTP drafter; experimental, not yet measured on GB10. |
+| `SPEC` | `1` | `0` turns speculative decoding off (no drafter needed). `copy` keeps the MTP drafter and, where the output repeats the request's own prompt or output (code edits, quotes), verifies up to 7 copied tokens per step instead; experimental, not yet measured on GB10. `dflash2` uses a DFlash2 block drafter instead of the MTP drafter; experimental, not yet measured on GB10. |
 | `DFLASH_DIR` | `~/models/NemoChonk-Nano-95B-A7B-DFlash2` | DFlash2 drafter (`config.json`, `model.safetensors`), for `SPEC=dflash2` |
-| `KV_BYTES` | 41666288693 (`SPEC=1`), 43813772341 (`SPEC=0`) | KV cache size in bytes; set it empty for vLLM's automatic size |
+| `KV_BYTES` | 41666288693 (`SPEC=1`), 40592546869 (`SPEC=copy`), 43813772341 (`SPEC=0`) | KV cache size in bytes; set it empty for vLLM's automatic size |
 | `MIN_P` | `0.005` | Default `min_p` for requests that do not set one (the model card recommends temperature 1.0, top_p 1.0, min_p 0.005). Empty = off |
 | `MOE_PRUNE` | `1` | `0` = exact top-10 expert routing |
 | `DETACH` | `0` | `1` = run in the background |

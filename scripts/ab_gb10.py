@@ -45,6 +45,7 @@ CONFIGS = {
     "trunk": ({}, TRUNK_ENV, []),
     "all": ({}, MOE_ENV + TRUNK_ENV, []),
     "all16k": ({}, MOE_ENV + TRUNK_ENV + ["NEMO_BUSY_BUDGET=12288"], ["--max-num-batched-tokens", "16384"]),
+    "copy": ({"SPEC": "copy"}, [], []),
     "dflash2": ({"SPEC": "dflash2"}, [], []),
 } | {n.lower(): ({}, [f"VLLM_ML5_{n}=1"], []) for n in TRUNK}
 
@@ -53,6 +54,9 @@ DECODE_PROMPTS = {
     "en": PROMPTS[1],
     "code": "Write a Python LRU cache class with type hints, docstrings and unit tests. Show the complete code.",
 }
+EDIT_FILE = "scripts/bench_gb10.py"  # its text follows the question: the answer repeats it
+EDIT_QUESTION = ("Rename the function stream_chat to chat_stream in this file. Do not plan or explain. "
+                 "Reply with the whole changed file only.")
 NLL_TEXTS = {
     "en": "docs/features/speculative_decoding/README.md",
     "code": "vllm/config/model.py",
@@ -107,7 +111,8 @@ def decode(base, model, a):
     for temperature in (0.0, 1.0):
         before = spec_counters(base)
         rates = {}
-        for name, question in DECODE_PROMPTS.items():
+        edit = f"{EDIT_QUESTION}\n\n{read(EDIT_FILE)}"
+        for name, question in (DECODE_PROMPTS | {"edit": edit}).items():
             prompt = f"[{time.time_ns()}] {question}"
             r = stream_chat(base, model, prompt, a.max_tokens, temperature, {"ignore_eos": True})
             rates[name] = {"completion_tokens": r["completion_tokens"], "tok_s": decode_rate(r)}

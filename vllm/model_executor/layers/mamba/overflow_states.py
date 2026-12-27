@@ -14,7 +14,8 @@ request.
 import torch
 
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
-from vllm.models.mistral.mistral_large5.nvidia.gdp_dec_fused import apply_update
+from vllm.model_executor.layers.mamba.replayed_states import ENABLED as REPLAY
+from vllm.model_executor.layers.mamba.replayed_states import VALUE_BLOCK, apply_update
 from vllm.triton_utils import tl, triton
 from vllm.v1.spec_decode.copy_drafts import (
     MAX_COPY_BATCH,
@@ -196,7 +197,7 @@ class OverflowCommitter:
             TILES=_TILES,
         )
         num_heads, v_dim, k_dim = states.recurrent_shape
-        block = 32
+        block = VALUE_BLOCK
         _commit_recurrent_kernel[
             (triton.cdiv(v_dim, block), num_heads * num_layers, num_reqs)
         ](
@@ -218,6 +219,7 @@ class OverflowCommitter:
             NH=states.gates.shape[2] - 1,
             BV=block,
             NUM_SLOTS=self.num_slots,
+            KEEP_UPDATES=REPLAY,
             num_warps=1,
         )
         return num_sampled.clamp(max=self.num_slots)
@@ -286,6 +288,7 @@ def _commit_recurrent_kernel(
     NH: tl.constexpr,
     BV: tl.constexpr,
     NUM_SLOTS: tl.constexpr,
+    KEEP_UPDATES: tl.constexpr,
 ):
     row = tl.program_id(2)
     num_sampled = tl.load(num_sampled_ptr + row)
@@ -294,40 +297,38 @@ def _commit_recurrent_kernel(
     layer, head = tl.program_id(1) // H, tl.program_id(1) % H
     state = 2 * layer + 1
     group = tl.load(state_group_indices_ptr + state)
-    slot = tl.load(
-        slots_ptr
-        + group * slots_stride_group
-        + row * slots_stride_row
-        + (NUM_SLOTS - 1)
-    ).to(tl.int64)
-    address = tl.load(state_base_addrs_ptr + state) + slot * tl.load(
-        state_block_strides_ptr + state
-    )
+    slots = slots_ptr + group * slots_stride_group + row * slots_stride_row
+    # The last slot whose state is stored, and the slots with updates after it.
+    first_token = 1 if KEEP_UPDATES else NUM_SLOTS
+    block_stride = tl.load(state_block_strides_ptr + state) // 4
     o_v = tl.program_id(0) * BV + tl.arange(0, BV)
+    base = (
+        tl.load(state_base_addrs_ptr + state).to(tl.pointer_type(tl.float32))
+        + (head * V + tl.program_id(0) * BV) * K
+    )
     h_ptr = (
-        address.to(tl.pointer_type(tl.float32))
-        + head * V * K
-        + o_v[:, None] * K
+        base
+        + tl.load(slots + first_token - 1).to(tl.int64) * block_stride
+        + tl.arange(0, BV)[:, None] * K
         + tl.arange(0, K)[None, :]
     )
     b_h = tl.load(h_ptr)
     first = tl.load(first_tokens_ptr + row).to(tl.int64)
     qkv = tl.load(qkv_addrs_ptr + layer).to(tl.pointer_type(tl.bfloat16))
     gates = tl.load(gates_addrs_ptr + layer).to(tl.pointer_type(tl.float32))
-    for token in range(NUM_SLOTS, num_sampled):
+    for token in range(first_token, num_sampled):
         gate = gates + ((first + token) * H + head) * (1 + NH)
         b_h *= tl.exp(tl.load(gate))
+        keys = qkv + (first + token) * qkv_stride + (H + head * NH) * K
+        values = qkv + (first + token) * qkv_stride + H * (1 + NH) * K + head * NH * V
         for j in tl.static_range(NH):
-            b_h = apply_update(
-                b_h,
-                qkv + (first + token) * qkv_stride,
-                head,
-                j,
-                tl.load(gate + 1 + j),
-                o_v,
-                H,
-                K,
-                V,
-                NH,
-            )
+            b_k = tl.load(keys + j * K + tl.arange(0, K)).to(tl.float32)
+            b_v = tl.load(values + j * V + o_v).to(tl.float32)
+            b_h = apply_update(b_h, b_k, b_v, tl.load(gate + 1 + j))
     tl.store(h_ptr, b_h)
+    if KEEP_UPDATES:
+        # The accepted count selects the last slot: make its updates do nothing.
+        for i in tl.static_range(1, NUM_SLOTS):
+            update = base + tl.load(slots + i).to(tl.int64) * block_stride
+            for j in tl.static_range(1 + NH):
+                tl.store(update + NH * (K + BV) + j, 0.0)

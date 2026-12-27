@@ -10,6 +10,7 @@ import torch.nn as nn
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.model_executor.layers.mamba import replayed_states
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncsByType
 from vllm.model_executor.layers.mamba.overflow_states import OverflowCommitter
 from vllm.triton_utils import tl, triton
@@ -188,16 +189,19 @@ class MambaHybridModelState(DefaultModelState):
             [block_tables.block_tables[gid].gpu for gid in mamba_group_ids],
             [block_tables.input_block_tables[gid] for gid in mamba_group_ids],
         )
+        forward_context = self.vllm_config.compilation_config.static_forward_context
+        layers = [
+            forward_context[name]
+            for gid in mamba_group_ids
+            for name in kv_cache_config.kv_cache_groups[gid].layer_names
+        ]
+        if replayed_states.ENABLED:
+            self._mamba_ctx.copy_replayed_states = replayed_states.ReplayedStateCopies(
+                layers
+            )
         if 1 + self.num_speculative_tokens > self._num_state_slots:
-            forward_context = self.vllm_config.compilation_config.static_forward_context
             self._overflow = OverflowCommitter(
-                self._mamba_ctx,
-                [
-                    forward_context[name]
-                    for gid in mamba_group_ids
-                    for name in kv_cache_config.kv_cache_groups[gid].layer_names
-                ],
-                self._num_state_slots,
+                self._mamba_ctx, layers, self._num_state_slots
             )
 
     def preprocess_state(

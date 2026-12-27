@@ -183,6 +183,7 @@ from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     maybe_create_adaptive_verification_manager,
     resolve_adaptive_cudagraph_mode,
 )
+from vllm.v1.worker.gpu.spec_decode.copy_drafts import CopyDrafter
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
     set_eagle3_aux_hidden_state_layers,
 )
@@ -333,6 +334,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
             self.use_aux_hidden_state_outputs = (
                 self.speculative_config.uses_aux_hidden_states
+            )
+
+        self.copy_drafter: CopyDrafter | None = None
+        if self.speculator is not None and self.speculative_config.copy_min_match:
+            self.copy_drafter = CopyDrafter(
+                self.max_num_reqs,
+                self.num_speculative_steps,
+                self.speculative_config.copy_min_match,
+                self.device,
             )
 
         # Draft tokens propagation - for spec-dec + struct outputs.
@@ -1272,6 +1282,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         with self.draft_context():
                             self.speculator.capture()
                     if self.adaptive_verification is not None and not profile_only:
+                        # Growing the workspace would free the one the graphs use.
+                        lock_workspace()
                         self.profile_adaptive_verification()
                         # Release the profiling runs' activations, or the
                         # allocator cache is counted as graph memory below.
@@ -1659,6 +1671,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
 
+        drafts = self.req_states.draft_tokens
+        if self.copy_drafter is not None:
+            # Sized for a copy that was not found: the missing drafts are token 0.
+            drafts = drafts.clamp(min=0)
         # Some input token ids are directly read from the last sampled tokens
         # and draft tokens. Also, get the logits indices to sample tokens from.
         logits_indices = combine_sampled_and_draft_tokens(
@@ -1668,7 +1684,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             query_start_loc,
             seq_lens,
             self.req_states.prefill_len.gpu,
-            self.req_states.draft_tokens,
+            drafts,
             cu_num_logits,
             total_num_logits,
             self.model_state.num_new_sampled_tokens_per_step,
@@ -1739,7 +1755,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             max_query_len=(
                 int(num_scheduled_tokens_upper_bound.max())
                 if adaptive_verification is not None
-                else None
+                else batch_desc.max_query_len
             ),
             mamba_prefill_checkpoints=align_mamba_prefill_checkpoints(
                 scheduler_output.mamba_prefill_checkpoints, req_ids
@@ -2528,6 +2544,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
             if num_spec_tokens < self.num_speculative_steps:
                 draft_tokens[:, num_spec_tokens:] = -1
+            if self.copy_drafter is not None and num_spec_tokens > 0:
+                self.copy_drafter.overwrite_drafts(
+                    draft_tokens,
+                    self.req_states.all_token_ids.gpu,
+                    self.req_states.total_len.gpu,
+                    input_batch.idx_mapping,
+                    num_sampled,
+                    int(input_batch.seq_lens_cpu_upper_bound.max()) + 1,
+                )
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
             if self.adaptive_verification is not None:
                 self.adaptive_verification.record_confidences(

@@ -48,6 +48,8 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
             if self.speculative_config
             else 0
         )
+        if self.speculative_config and self.speculative_config.copy_min_match:
+            self.num_spec = vllm_config.num_spec_tokens_with_state
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MambaSpec:
         spec = super().get_kv_cache_spec(vllm_config)

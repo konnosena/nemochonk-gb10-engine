@@ -11,6 +11,7 @@ import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncsByType
+from vllm.model_executor.layers.mamba.overflow_states import OverflowCommitter
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
@@ -21,6 +22,7 @@ from vllm.v1.attention.backends.short_conv_attn import (
 )
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.spec_decode.copy_drafts import MAX_COPY_BATCH, assign_overflow_rows
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -115,6 +117,10 @@ class MambaHybridModelState(DefaultModelState):
         self.recoverssm = (
             RecoverSSMState() if self.cache_config.use_kda_recoverssm else None
         )
+        self._num_state_slots = 1 + vllm_config.num_spec_tokens_with_state
+        self._overflow: OverflowCommitter | None = None
+        # The rows of the step in flight that `_overflow` commits.
+        self._overflow_rows: tuple[torch.Tensor, torch.Tensor] | None = None
         if self.prefix_caching or self._use_replayssm_trackers:
             self._mamba_ctx: MambaSpecDecodeGPUContext | None = None
             self._mamba_state_copy_funcs: MambaStateCopyFuncsByType | None = None
@@ -183,6 +189,19 @@ class MambaHybridModelState(DefaultModelState):
             [block_tables.block_tables[gid].gpu for gid in mamba_group_ids],
             [block_tables.input_block_tables[gid] for gid in mamba_group_ids],
         )
+        num_overflow_rows = 1 + self.num_speculative_tokens - self._num_state_slots
+        if num_overflow_rows > 0:
+            forward_context = self.vllm_config.compilation_config.static_forward_context
+            self._overflow = OverflowCommitter(
+                self._mamba_ctx,
+                [
+                    forward_context[name]
+                    for gid in mamba_group_ids
+                    for name in kv_cache_config.kv_cache_groups[gid].layer_names
+                ],
+                self._num_state_slots,
+                num_overflow_rows,
+            )
 
     def preprocess_state(
         self,
@@ -306,15 +325,24 @@ class MambaHybridModelState(DefaultModelState):
             # Test request state, not num_scheduled_tokens == draft_count+1:
             # adaptive rewrites num_scheduled_tokens to an even split, so that
             # equality rarely holds and would demote every verify row to decode.
+            max_window = self.num_speculative_tokens + 1
+            if self._overflow is not None and input_batch.num_reqs > MAX_COPY_BATCH:
+                # Only the dummy batches of CUDA graph captures have longer rows.
+                max_window = self._num_state_slots
             is_decode = (
                 ~is_prefilling_np
                 & (input_batch.num_scheduled_tokens > 0)
-                & (input_batch.num_scheduled_tokens <= self.num_speculative_tokens + 1)
+                & (input_batch.num_scheduled_tokens <= max_window)
             )
             num_decode_draft_tokens_np[: input_batch.num_reqs] = np.where(
                 is_decode, num_draft_tokens_per_req, -1
             )
             num_decode_draft_tokens_cpu = torch.from_numpy(num_decode_draft_tokens_np)
+            if self._overflow is not None:
+                self._plan_overflow(
+                    num_decode_draft_tokens_np[: input_batch.num_reqs] + 1,
+                    max_query_len,
+                )
 
         if self.prefix_caching:
             ctx = self._mamba_ctx
@@ -387,6 +415,26 @@ class MambaHybridModelState(DefaultModelState):
             )
         return attn_metadata
 
+    def _plan_overflow(self, window_lens: np.ndarray, max_query_len: int) -> None:
+        """Note the rows to commit if the step runs the layers with windows of more
+        tokens than state slots. `window_lens` is 0 for rows that verify nothing."""
+        self._overflow_rows = None
+        is_window = window_lens > 0
+        # As in GDNAttentionMetadataBuilder.build().
+        max_window = max_query_len if is_window.all() else window_lens.max()
+        if max_window <= self._num_state_slots:
+            return
+        assert is_window.sum() <= MAX_COPY_BATCH
+        conv_rows = np.cumsum(is_window) * is_window
+        parts = np.full(len(window_lens), -1)
+        parts[is_window] = assign_overflow_rows(
+            window_lens[is_window].tolist(), self._num_state_slots
+        )
+        rows = async_tensor_h2d(
+            np.stack((conv_rows, parts)), device=self.device, dtype=torch.int32
+        )
+        self._overflow_rows = (rows[0], rows[1])
+
     def postprocess_state(
         self,
         idx_mapping: torch.Tensor,
@@ -396,6 +444,13 @@ class MambaHybridModelState(DefaultModelState):
         # Chunked prefill does not sample a token, so num_sampled can be 0.
         # Mamba treats num_accepted_tokens=1 as the neutral non-spec value.
         num_reqs = idx_mapping.shape[0]
+        if self._overflow is not None and self._overflow_rows is not None:
+            assert isinstance(num_sampled, torch.Tensor)
+            conv_rows, parts = self._overflow_rows
+            num_sampled = self._overflow.commit(
+                conv_rows[:num_reqs], parts[:num_reqs], num_sampled
+            )
+            self._overflow_rows = None
         if num_reqs:
             if not isinstance(num_sampled, int):
                 # idx_mapping may contain -1 sentinels (filtered rows) under PP; the

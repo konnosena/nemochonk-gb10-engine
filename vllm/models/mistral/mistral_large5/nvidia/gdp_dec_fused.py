@@ -16,7 +16,8 @@ with the arithmetic of the torch ops (libdevice expf / log1p, IEEE division: `-e
 dt_bias)` clamped at the lower bound, `1 / (1 + exp(-x))`), and runs FLA's recurrence on the token's three
 Householder steps with FLA's own expressions and tile shape (BK = 128, BV = 32, one warp; L2 norm of q and k in
 the kernel, decay applied on the first step only, q read on the last step only), storing the state once per token
-into the token's slot. Meant to be bit-identical to the FLA path (checked by bench/t_gdpdec.py).
+into the token's slot. With OVERFLOW, the tokens of a window past its SLOTS store it in `OverflowStates`. Meant to be
+bit-identical to the FLA path (checked by bench/t_gdpdec.py).
 """
 
 import os
@@ -24,6 +25,7 @@ import os
 import torch
 
 from vllm.triton_utils import tl, tldevice, triton
+from vllm.v1.spec_decode.copy_drafts import MAX_COPY_REQS
 
 ENABLED = os.environ.get("VLLM_ML5_GDP_DEC_FUSED", "0").lower() in ("1", "true")
 
@@ -31,9 +33,9 @@ ENABLED = os.environ.get("VLLM_ML5_GDP_DEC_FUSED", "0").lower() in ("1", "true")
 @triton.jit(do_not_specialize=["N"])
 def _gdp_dec_kernel(
     qkv, s_qkv, dec, s_dec, bl, s_bl, a_log, dt_bias, lower_bound,
-    h0, s_h0, o, s_o, cu, idx, s_idx_n, s_idx_t, nacc, scale, N,
+    h0, s_h0, o, s_o, cu, idx, s_idx_n, s_idx_t, nacc, scale, N, extra, s_extra, extra_part,
     H: tl.constexpr, K: tl.constexpr, V: tl.constexpr, NH: tl.constexpr, BV: tl.constexpr,
-    HAS_LB: tl.constexpr, IS_SPEC: tl.constexpr,
+    HAS_LB: tl.constexpr, IS_SPEC: tl.constexpr, SLOTS: tl.constexpr, OVERFLOW: tl.constexpr,
 ):
     i_v, i_nh = tl.program_id(0), tl.program_id(1)
     i_n, i_h = i_nh // H, i_nh % H
@@ -81,9 +83,15 @@ def _gdp_dec_kernel(
             b_h += b_v[:, None] * b_k[None, :]
         b_o = tl.sum(b_h * b_q[None, :], 1)
         tl.store(o + tok * s_o + i_h * V + o_v, b_o.to(o.dtype.element_ty))
-        final_idx = tl.load(idx + i_n * s_idx_n + t * s_idx_t).to(tl.int64)
-        if final_idx > 0:
-            tl.store(p_h + final_idx * s_h0, b_h.to(h0.dtype.element_ty))
+        if OVERFLOW > 0 and t >= SLOTS:
+            part = tl.load(extra_part + i_n).to(tl.int64)
+            if part >= 0:
+                p_x = extra + (part * OVERFLOW + t - SLOTS) * s_extra + i_h * V * K + o_v[:, None] * K + o_k[None, :]
+                tl.store(p_x, b_h.to(h0.dtype.element_ty))
+        else:
+            final_idx = tl.load(idx + i_n * s_idx_n + t * s_idx_t).to(tl.int64)
+            if final_idx > 0:
+                tl.store(p_h + final_idx * s_h0, b_h.to(h0.dtype.element_ty))
 
 
 def gdp_decode_fused(
@@ -102,10 +110,12 @@ def gdp_decode_fused(
     K: int,
     V: int,
     NH: int,
+    overflow: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
     """mixed_qkv [T, H*K + H*NH*K + H*NH*V] (q | k [H, NH, K] | v [H, NH, V]; unit column stride), decay [T, H],
     beta_logits [T, H, NH], ssm_state [slots, H, V, K], state_indices [N, W], query_start_loc [N + 1],
-    num_accepted_tokens [N] or None, output [T, H, V]: updates the slots in place and writes the outputs."""
+    num_accepted_tokens [N] or None, output [T, H, V]: updates the slots in place and writes the outputs.
+    overflow: `OverflowStates.recurrent` and the part of it for each window, for windows of more than W tokens."""
     N = query_start_loc.shape[0] - 1
     if N <= 0:
         return
@@ -114,13 +124,16 @@ def gdp_decode_fused(
     assert output.stride(2) == 1 and output.stride(1) == V
     assert ssm_state.stride(3) == 1 and ssm_state.stride(2) == K and ssm_state.stride(1) == V * K
     BV = 32
+    extra, extra_part = overflow if overflow is not None else (ssm_state, query_start_loc)
     _gdp_dec_kernel[(triton.cdiv(V, BV), N * H)](
         mixed_qkv, mixed_qkv.stride(0), decay, decay.stride(0), beta_logits, beta_logits.stride(0),
         a_log, dt_bias, float(lower_bound) if lower_bound is not None else 0.0,
         ssm_state, ssm_state.stride(0), output, output.stride(0), query_start_loc,
         state_indices, state_indices.stride(0), state_indices.stride(1) if state_indices.dim() > 1 else 1,
         num_accepted_tokens if num_accepted_tokens is not None else query_start_loc,
-        K ** -0.5, N,
+        K ** -0.5, N, extra, extra.stride(0), extra_part,
         H=H, K=K, V=V, NH=NH, BV=BV, HAS_LB=lower_bound is not None, IS_SPEC=num_accepted_tokens is not None,
+        SLOTS=state_indices.shape[1] if state_indices.dim() > 1 else 1,
+        OVERFLOW=extra.shape[0] // MAX_COPY_REQS if overflow is not None else 0,
         num_warps=1, num_stages=3,
     )

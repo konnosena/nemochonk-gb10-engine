@@ -46,6 +46,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateDtypeCalculator,
     is_conv_state_dim_first,
 )
+from vllm.model_executor.layers.mamba.overflow_states import OverflowStates
 from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
     causal_conv1d_fn,
     causal_conv1d_update,
@@ -772,6 +773,17 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         self._checkpoint_alignment = gdp_prefill_checkpoint_alignment(
             vllm_config, self.prefills_in_cudnn
         )
+        num_overflow_rows = (
+            vllm_config.num_spec_tokens_for_verification - self.num_spec
+        )
+        self.overflow_states: OverflowStates | None = None
+        if num_overflow_rows > 0:
+            self.overflow_states = OverflowStates(
+                num_overflow_rows,
+                *self.get_state_shape(),
+                dtypes=self.get_state_dtype(),
+                device=vllm_config.device_config.device,
+            )
         self._checkpoint_exporter = MambaPrefillCheckpointExporter(
             state_len=self.conv_kernel_size - 1
         )
@@ -1158,6 +1170,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             or metadata.num_prefills
             or bool(metadata.num_spec_decodes) != bool(self.num_spec)
             or not (metadata.num_decodes or metadata.num_spec_decodes)
+            or metadata.overflow_rows is not None
         ):
             return False
         return (
@@ -1380,16 +1393,31 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         num_accepted_tokens = num_accepted_tokens[:num_windows]
 
         conv_state, conv_weight = self._conv_state_and_weight()
+        conv_slots, conv_accepted = state_indices[:, 0], num_accepted_tokens
+        max_query_len = state_indices.shape[1]
+        overflow = metadata.overflow_rows
+        if overflow is not None:
+            states = self.overflow_states
+            assert states is not None
+            overflow = overflow[:num_windows]
+            num_inputs = self.conv_kernel_size - 1
+            states.load_history(
+                conv_state.transpose(-1, -2), conv_slots, conv_accepted, num_inputs
+            )
+            conv_state = states.conv.transpose(-1, -2)
+            conv_slots = states.conv_rows[:num_windows]
+            conv_accepted = states.accepted[:num_windows]
+            max_query_len = conv_state.shape[2] - num_inputs + 1
         mixed_qkv = causal_conv1d_update(
             mixed_qkv,
             conv_state,
             conv_weight,
             None,
             "silu",
-            conv_state_indices=state_indices[:, 0],
-            num_accepted_tokens=num_accepted_tokens,
+            conv_state_indices=conv_slots,
+            num_accepted_tokens=conv_accepted,
             query_start_loc=query_start_loc,
-            max_query_len=state_indices.shape[1],
+            max_query_len=max_query_len,
             validate_data=False,
         )
         output = mixed_qkv.new_empty(
@@ -1403,6 +1431,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             query_start_loc,
             num_accepted_tokens,
             output,
+            overflow_rows=overflow,
         )
         return output
 
@@ -1417,6 +1446,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         output: torch.Tensor,
         kv_out: tuple[torch.Tensor, torch.Tensor] | None = None,
         window_slots: tuple[torch.Tensor, torch.Tensor] | None = None,
+        overflow_rows: torch.Tensor | None = None,
     ) -> None:
         """The delta rule over convolved windows of tokens, in Cake when it runs
         their width and every window is full. Ragged windows, where a proposer
@@ -1432,6 +1462,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         if (
             state_indices.shape[1] in self.cake_windows
             and mixed_qkv.shape[0] == state_indices.numel()
+            and overflow_rows is None
         ):
             gated_delta_net_decode_fp32_state(
                 q,
@@ -1452,11 +1483,16 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         if kv_out is None:
             from vllm.models.mistral.mistral_large5.nvidia import gdp_dec_fused as _gdf
 
-            if _gdf.ENABLED:
+            if _gdf.ENABLED or overflow_rows is not None:
+                overflow = None
+                if overflow_rows is not None:
+                    assert self.overflow_states is not None
+                    overflow = (self.overflow_states.recurrent, overflow_rows)
                 _gdf.gdp_decode_fused(
                     mixed_qkv, decay, beta_logits, self.A_log, self.dt_bias, self.decay_lower_bound, ssm_state,
                     state_indices, query_start_loc, num_accepted_tokens, output,
                     self.local_v_heads, self.head_k_dim, self.head_v_dim, self.num_householder,
+                    overflow,
                 )
                 return
         g, beta = self._gates(decay, beta_logits)

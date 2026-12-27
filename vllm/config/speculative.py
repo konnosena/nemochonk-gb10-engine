@@ -574,6 +574,13 @@ class SpeculativeConfig:
     inclusive batch-size range.
     """
 
+    copy_min_match: int | None = Field(default=None, ge=2)
+    """Verify tokens copied from the request's own prompt and output in place of
+    the drafter's, when at least this many of its last tokens occurred in it
+    before. `num_speculative_tokens` is then the most tokens copied per step, and
+    `num_speculative_tokens_per_batch_size` gives the drafter's own depth. Unset
+    copies nothing."""
+
     # params generated in the post-init stage
     draft_model_config: SkipValidation[ModelConfig] = None
     """The configuration of the draft model initialized internal."""
@@ -765,6 +772,7 @@ class SpeculativeConfig:
             "target_model_config",
             "target_parallel_config",
             "num_speculative_tokens_per_batch_size",
+            "copy_min_match",
             "draft_parallel_config",
             "suffix_decoding_max_tree_depth",
             "suffix_decoding_max_cached_requests",
@@ -1610,7 +1618,36 @@ class SpeculativeConfig:
                 "materializes. Disable one of them."
             )
 
+        if self.copy_min_match is not None:
+            self._verify_copy_drafts()
+
         return self
+
+    def _verify_copy_drafts(self) -> None:
+        if self.method != "mtp":
+            raise ValueError("copy_min_match needs speculative method 'mtp'.")
+        if self.max_drafter_tokens >= self.num_speculative_tokens:
+            raise ValueError(
+                "copy_min_match needs num_speculative_tokens_per_batch_size entries "
+                f"below num_speculative_tokens={self.num_speculative_tokens}, the "
+                "number of tokens to copy."
+            )
+        if (
+            self.draft_sample_method != "greedy"
+            or self.rejection_sample_method != "standard"
+            or self.enable_adaptive_verification
+        ):
+            raise ValueError(
+                "copy_min_match needs draft_sample_method='greedy' and "
+                "rejection_sample_method='standard', without adaptive verification."
+            )
+
+    @property
+    def max_drafter_tokens(self) -> int:
+        """Most tokens the drafter itself drafts for a request in one step."""
+        if not self.num_speculative_tokens_per_batch_size:
+            return self.num_speculative_tokens
+        return max(k for _, _, k in self.num_speculative_tokens_per_batch_size)
 
     @property
     def speculator_config(self) -> SpeculatorConfig:

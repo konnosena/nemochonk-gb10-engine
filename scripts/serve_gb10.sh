@@ -12,6 +12,8 @@
 #   scripts/serve_gb10.sh --some-vllm-flag ...    # extra arguments are passed to `vllm serve`
 #   SPEC=dflash2 DFLASH_DIR=~/models/NemoChonk-Nano-95B-A7B-DFlash2 ... scripts/serve_gb10.sh
 #                                                 # block drafter instead of the MTP one (not yet measured on GB10)
+#   SPEC=copy ... scripts/serve_gb10.sh           # MTP drafter; output that repeats the request's own text (code edits,
+#                                                 # quotes) is copied, up to 7 tokens per step (not yet measured on GB10)
 set -euo pipefail
 ENGINE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
@@ -21,7 +23,7 @@ DRAFTER_DIR=${DRAFTER_DIR:-$HOME/models/nemochonk-nano-ja-mtp-drafter}  # drafte
 WORK_DIR=${WORK_DIR:-$HOME/nemochonk-gb10}       # venv (from install_gb10.sh), caches, logs
 PORT=${PORT:-8080}
 HOST=${HOST:-127.0.0.1}                          # 0.0.0.0 = reachable from the network (the API has no authentication)
-SPEC=${SPEC:-1}                                  # speculative decoding: 1 = MTP drafter, dflash2 = DFlash2 drafter, 0 = off
+SPEC=${SPEC:-1}                                  # speculative decoding: 1 = MTP drafter, copy = MTP drafter + copies, dflash2 = DFlash2 drafter, 0 = off
 DFLASH_DIR=${DFLASH_DIR:-$HOME/models/NemoChonk-Nano-95B-A7B-DFlash2}  # DFlash2 drafter (SPEC=dflash2 only)
 DFLASH_K=${DFLASH_K:-15}                         # SPEC=dflash2: draft tokens per step (1-15); 7 needs less than half the state memory
 DFLASH_INT4=${DFLASH_INT4:-1}                    # SPEC=dflash2: 1 = INT4 drafter MLPs (same acceptance, faster drafting), 0 = BF16
@@ -32,6 +34,7 @@ MOE_PRUNE=${MOE_PRUNE:-1}                        # 1 = decode-time routed-expert
 DETACH=${DETACH:-0}                              # 1 = run the container in the background
 CONTAINER=${CONTAINER:-nemochonk-gb10}
 WARMUP=${WARMUP:-1}                              # 1 = send warm-up requests once the server is up
+EXTRA_ENV=${EXTRA_ENV:-}                         # space-separated NAME=VALUE for the container, override the settings below
 
 # ---------------------------------------------------------------- fixed configuration
 IMAGE=vllm/vllm-omni:nightly-f6e0087788a977e906200deb77e2605f5a9ca5d1@sha256:83ed4af2c538c67cb594874f64ab6eec0dcdde577f084cc99193a55d3d2c8c71
@@ -43,6 +46,8 @@ MAXBATCHED=12288
 GMU=0.88                                         # do not raise: start-up can run out of memory
 # draft tokens per step by number of running requests: 1 -> K=2, 2-12 -> K=1, >= 13 -> no drafting
 SPEC_CFG='{"method":"mtp","num_speculative_tokens":2,"num_speculative_tokens_per_batch_size":[[1,1,2],[2,12,1],[13,1024,0]]}'
+# The same MTP depths, and 7 tokens copied from the request's own prompt and output when its last 12 occurred there before.
+COPY_CFG='{"method":"mtp","num_speculative_tokens":7,"copy_min_match":12,"num_speculative_tokens_per_batch_size":[[1,1,2],[2,12,1],[13,1024,0]]}'
 # DFlash2 proposes DFLASH_K tokens in one pass; adaptive verification picks how many of them the target checks. Every
 # request holds a recurrent state per draft token, hence fewer requests. The drafter is trained to match the target's
 # T=1 distribution, so sampled requests also sample their drafts. The target and the drafter have different config and
@@ -52,6 +57,7 @@ DFLASH_MAXSEQS=32
 if [ -z "${KV_BYTES+x}" ]; then
   case "$SPEC" in
     1) KV_BYTES=41666288693 ;;                   # the drafter layer takes 2 GiB
+    copy) KV_BYTES=40592546869 ;;                # 3 GiB: drafter layer, states of the copied tokens, more CUDA graphs
     dflash2) KV_BYTES=40592546869 ;;             # drafter weights, draft distributions, state buffers: 3 GiB
     *) KV_BYTES=43813772341 ;;
   esac
@@ -66,8 +72,9 @@ for so in sw2/_sw2_C.so sw2/_sw2p_C.so sw2/_fpf_C.so sw2/_fpf6_C.so fidx/_fidx_C
   [ -f "$NV/$so" ] || { echo "missing kernel library $so; run csrc_gb10/build.sh"; exit 1; }
 done
 SPEC_ARGS=(); SPEC_ENV=(); DRAFTER_MOUNT=()
-case "$SPEC" in 0|1|dflash2) ;; *) echo "SPEC=$SPEC: expected 1, dflash2 or 0"; exit 1 ;; esac
-if [ "$SPEC" = "1" ]; then
+case "$SPEC" in 0|1|copy|dflash2) ;; *) echo "SPEC=$SPEC: expected 1, copy, dflash2 or 0"; exit 1 ;; esac
+if [ "$SPEC" = "copy" ]; then SPEC_CFG=$COPY_CFG; fi
+if [ "$SPEC" = "1" ] || [ "$SPEC" = "copy" ]; then
   [ -f "$DRAFTER_DIR/$DRAFTER_FILE" ] && [ -f "$DRAFTER_DIR/$DRAFT_VOCAB_FILE" ] || {
     echo "DRAFTER_DIR=$DRAFTER_DIR needs $DRAFTER_FILE and $DRAFT_VOCAB_FILE (or run with SPEC=0)"; exit 1; }
   DRAFTER_MOUNT=(-v "$DRAFTER_DIR":/drafter:ro)
@@ -141,11 +148,14 @@ SERVE_ARGS=(
   --max-model-len "$MAXLEN" --max-num-seqs "$MAXSEQS" --max-num-batched-tokens "$MAXBATCHED"
   --gpu-memory-utilization "$GMU" "${KV_ARGS[@]}" "${SPEC_ARGS[@]}" "${GEN_ARGS[@]}" "$@"
 )
+read -ra EXTRA <<<"$EXTRA_ENV"
+EXTRA_ARGS=()
+for kv in "${EXTRA[@]}"; do EXTRA_ARGS+=(-e "$kv"); done
 DOCKER_ARGS=(
   --init --name "$CONTAINER" --gpus all --ipc=host --network host
   --ulimit memlock=-1 --ulimit stack=67108864
   -v "$WORK_DIR":/work -v "$ENGINE_DIR":/work/src:ro -v "$MODEL_DIR":/model:ro "${DRAFTER_MOUNT[@]}"
-  "${ENV_ARGS[@]}" "${SPEC_ENV[@]}"
+  "${ENV_ARGS[@]}" "${SPEC_ENV[@]}" "${EXTRA_ARGS[@]}"
   --entrypoint /work/src/scripts/container_serve.sh
 )
 

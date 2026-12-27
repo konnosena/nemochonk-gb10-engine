@@ -974,10 +974,14 @@ class MistralLarge5HybridState(HasInnerState, IsHybrid, SupportsMambaPrefixCachi
     def get_mamba_state_shape_from_config(
         cls, vllm_config: VllmConfig
     ) -> tuple[tuple[int, int], tuple[int, int, int]]:
+        num_spec = vllm_config.num_speculative_tokens
+        speculative_config = vllm_config.speculative_config
+        if speculative_config is not None and speculative_config.copy_min_match:
+            num_spec = vllm_config.num_spec_tokens_with_state
         return MistralGDPAttention.state_shape(
             vllm_config.model_config.hf_text_config,
             vllm_config.parallel_config.tensor_parallel_size,
-            vllm_config.num_speculative_tokens,
+            num_spec,
         )
 
     @classmethod

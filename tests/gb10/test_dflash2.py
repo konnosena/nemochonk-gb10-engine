@@ -58,10 +58,14 @@ def launch(target: str, drafter: str | None, **kwargs) -> LLM:
         max_model_len=4096,
         max_num_batched_tokens=1024,
         max_logprobs=VOCAB_SIZE,
-        enable_prefix_caching=False,
         performance_mode="interactivity",
         disable_log_stats=False,
-        **{"gpu_memory_utilization": 0.4, "max_num_seqs": 8, **kwargs},
+        **{
+            "gpu_memory_utilization": 0.4,
+            "max_num_seqs": 8,
+            "enable_prefix_caching": False,
+            **kwargs,
+        },
     )
 
 
@@ -194,13 +198,13 @@ def test_drafts_match_reference(engine, paths, monkeypatch):
     )
 
 
-@pytest.mark.parametrize("temperature,min_p", [(1.0, 0.0), (1.0, 0.005), (0.6, 0.005)])
-def test_sampled_output_follows_target_distribution(engine, temperature, min_p):
+def assert_samples_follow_target(
+    engine: LLM, prompt: list[int], temperature: float, min_p: float
+) -> None:
     """Accepted, corrected and bonus tokens all follow the target's filtered
     distribution, given the tokens before them."""
     # The same spread after the temperature, so that drafts are accepted at any.
     scale_head(engine, 2.0 * temperature)
-    (prompt,) = random_prompts([40], VOCAB_SIZE)
     num_samples, num_tokens = 6000, 4
     params = [
         SamplingParams(
@@ -253,3 +257,9 @@ def test_sampled_output_follows_target_distribution(engine, temperature, min_p):
         dof = torch.tensor(len(counts) - 1.0)
         p_value = torch.special.gammaincc(dof / 2, chi2 / 2)
         assert p_value > 1e-4, (prefix, len(following), float(chi2), len(counts))
+
+
+@pytest.mark.parametrize("temperature,min_p", [(1.0, 0.0), (1.0, 0.005), (0.6, 0.005)])
+def test_sampled_output_follows_target_distribution(engine, temperature, min_p):
+    (prompt,) = random_prompts([40], VOCAB_SIZE)
+    assert_samples_follow_target(engine, prompt, temperature, min_p)

@@ -17,6 +17,7 @@ import os
 
 import torch
 
+from vllm.models.mistral.mistral_large5.nvidia import trunk_fused
 from vllm.models.mistral.mistral_large5.nvidia.wide_hq import HummingQAct
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.triton_utils import tl, triton
@@ -106,6 +107,8 @@ def _gated_hq(x: torch.Tensor, z: torch.Tensor, weight: torch.Tensor, eps: float
     t, n = x.shape
     if t == 0:
         return y, q, s
+    if (normed := trunk_fused.take_normed(x)) is not None:
+        return y, *normed
     quant = t >= min_rows
     if quant and not _LOGGED:
         _LOGGED.append(1)
@@ -126,26 +129,34 @@ def _gated_hq(x: torch.Tensor, z: torch.Tensor, weight: torch.Tensor, eps: float
 direct_register_custom_op(op_name="ml5_gated_rms_hq", op_func=_gated_hq, fake_impl=_gated_hq_fake)
 
 
-def o_norm_input(norm, x: torch.Tensor, z: torch.Tensor, o_proj):
-    """o_norm(x, z), as o_proj's pre-quantized Humming input when o_proj opted in (mode 2, an MXFP8 twin)."""
+def takes_mxfp8(norm, o_proj) -> bool:
+    """Whether o_norm may write o_proj's MXFP8 input: o_proj opted in (mode 2, an MXFP8 twin) and the norm is the known one."""
     mode, min_rows = getattr(o_proj, "_ml5_hq", (0, 0))
-    if not (
+    return (
         GATED_HQ
         and mode == 2
         and min_rows > 0
+        and norm.group_size == 64
+        and not norm.norm_before_gate
+        and norm.activation in ("silu", "swish")
+        and norm.weight.dim() == 1
+        and norm.weight.shape[0] % 64 == 0
+    )
+
+
+def o_norm_input(norm, x: torch.Tensor, z: torch.Tensor, o_proj):
+    """o_norm(x, z), as o_proj's pre-quantized Humming input if it takes that."""
+    if not (
+        takes_mxfp8(norm, o_proj)
         and x.dim() == 2
         and z is not None
         and z.dim() == 2
         and x.stride(-1) == 1
         and z.stride(-1) == 1
         and x.dtype == torch.bfloat16
-        and norm.group_size == 64
-        and not norm.norm_before_gate
-        and norm.activation in ("silu", "swish")
-        and norm.weight.dim() == 1
-        and x.shape[-1] % 64 == 0
     ):
         return norm(x, z)
+    min_rows = o_proj._ml5_hq[1]
     y, q, s = torch.ops.vllm.ml5_gated_rms_hq(x, z, norm.weight, norm.eps, 64, min_rows)
     return HummingQAct(
         data=q,

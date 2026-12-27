@@ -27,6 +27,36 @@ __device__ __forceinline__ void mbar_wait(u64* b, uint32_t parity) {
       "r"(parity)
       : "memory");
 }
+// between the blocks of a cluster: a value to / an arrival at the same address in block `rank`, and the wait for them
+__device__ __forceinline__ void store_at(float* p, uint32_t rank, float v) {
+  asm volatile("{\n.reg .b32 a;\nmapa.shared::cluster.u32 a, %0, %1;\nst.shared::cluster.f32 [a], %2;\n}\n" ::"r"(su(p)),
+               "r"(rank), "f"(v)
+               : "memory");
+}
+__device__ __forceinline__ void mbar_arrive_at(u64* b, uint32_t rank) {
+  asm volatile(
+      "{\n.reg .b32 a;\nmapa.shared::cluster.u32 a, %0, %1;\n"
+      "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [a];\n}\n" ::"r"(su(b)),
+      "r"(rank)
+      : "memory");
+}
+__device__ __forceinline__ void mbar_wait_cluster(u64* b, uint32_t parity) {
+  asm volatile(
+      "{\n.reg .pred p;\nWAIT_%=:\n"
+      "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], %1;\n"
+      "@!p bra WAIT_%=;\n}\n" ::"r"(su(b)),
+      "r"(parity)
+      : "memory");
+}
+__device__ __forceinline__ void cluster_sync() {
+  asm volatile("barrier.cluster.arrive.release.aligned;\nbarrier.cluster.wait.acquire.aligned;\n" ::: "memory");
+}
+// E8M0 scale of values up to am in e4m3, and its inverse
+__device__ __forceinline__ uint32_t mx8_scale(float am, float& inv) {
+  const uint32_t e8 = (__float_as_uint(fmaxf(am * (1.f / 448.f), 1e-30f)) + 0x7FFFFFu) >> 23;
+  inv = __uint_as_float((254u - e8) << 23);
+  return e8;
+}
 __device__ __forceinline__ void cp_arrive_noinc(u64* b) {
   asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];\n" ::"r"(su(b)) : "memory");
 }

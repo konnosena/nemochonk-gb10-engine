@@ -331,8 +331,8 @@ struct EpiRelu2Mx8 : EpiBase {  // clamped ReLU^2 (with the BF16 rounding points
       am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
       am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
       if (R >= rows) continue;
-      const uint32_t e8 = (__float_as_uint(fmaxf(am * (1.f / 448.f), 1e-30f)) + 0x7FFFFFu) >> 23;
-      const float inv = __uint_as_float((254u - e8) << 23);
+      float inv;
+      const uint32_t e8 = mx8_scale(am, inv);
       const uint32_t o0 = e4m3x2(y[0] * inv, y[1] * inv) | (e4m3x2(y[2] * inv, y[3] * inv) << 16);
       const uint32_t o1 = e4m3x2(y[4] * inv, y[5] * inv) | (e4m3x2(y[6] * inv, y[7] * inv) << 16);
       *reinterpret_cast<uint2*>(q + R * N + n0 + s.c0) = make_uint2(o0, o1);

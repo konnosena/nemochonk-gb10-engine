@@ -134,6 +134,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 | `MOE_PRUNE` | `1` | `0` = exact top-10 expert routing |
 | `DETACH` | `0` | `1` = run in the background |
 | `WARMUP` | `1` | `0` = skip the warm-up requests |
+| `EXTRA_ENV` | empty | Space-separated `NAME=VALUE` pairs set in the container; they override the script's own settings (for A/B runs, see `scripts/ab_gb10.py`) |
 
 All other engine settings are fixed in `scripts/serve_gb10.sh` to the tested configuration. Extra arguments
 to `serve_gb10.sh` are passed to `vllm serve`. The server uses most of the unified memory; do not run other

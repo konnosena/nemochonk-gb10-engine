@@ -32,6 +32,7 @@ MOE_PRUNE=${MOE_PRUNE:-1}                        # 1 = decode-time routed-expert
 DETACH=${DETACH:-0}                              # 1 = run the container in the background
 CONTAINER=${CONTAINER:-nemochonk-gb10}
 WARMUP=${WARMUP:-1}                              # 1 = send warm-up requests once the server is up
+EXTRA_ENV=${EXTRA_ENV:-}                         # space-separated NAME=VALUE for the container, override the settings below
 
 # ---------------------------------------------------------------- fixed configuration
 IMAGE=vllm/vllm-omni:nightly-f6e0087788a977e906200deb77e2605f5a9ca5d1@sha256:83ed4af2c538c67cb594874f64ab6eec0dcdde577f084cc99193a55d3d2c8c71
@@ -141,11 +142,14 @@ SERVE_ARGS=(
   --max-model-len "$MAXLEN" --max-num-seqs "$MAXSEQS" --max-num-batched-tokens "$MAXBATCHED"
   --gpu-memory-utilization "$GMU" "${KV_ARGS[@]}" "${SPEC_ARGS[@]}" "${GEN_ARGS[@]}" "$@"
 )
+read -ra EXTRA <<<"$EXTRA_ENV"
+EXTRA_ARGS=()
+for kv in "${EXTRA[@]}"; do EXTRA_ARGS+=(-e "$kv"); done
 DOCKER_ARGS=(
   --init --name "$CONTAINER" --gpus all --ipc=host --network host
   --ulimit memlock=-1 --ulimit stack=67108864
   -v "$WORK_DIR":/work -v "$ENGINE_DIR":/work/src:ro -v "$MODEL_DIR":/model:ro "${DRAFTER_MOUNT[@]}"
-  "${ENV_ARGS[@]}" "${SPEC_ENV[@]}"
+  "${ENV_ARGS[@]}" "${SPEC_ENV[@]}" "${EXTRA_ARGS[@]}"
   --entrypoint /work/src/scripts/container_serve.sh
 )
 

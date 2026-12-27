@@ -15,7 +15,8 @@ HIDDEN_SIZE = 512
 WINDOW = 256
 MASK_TOKEN_ID = 9
 
-# The real model's widths outside MLPs and experts, for the released drafter.
+# The real model's widths outside dense MLPs and its quantization, for the released
+# drafter.
 WIDE_PATTERN = "M-*EME*EM-"
 WIDE_TARGET_LAYER_IDS = [2, 4, 6, 8, len(WIDE_PATTERN)]
 WIDE_TARGET = {
@@ -33,9 +34,11 @@ WIDE_TARGET = {
     "moe": {
         "num_experts": 16,
         "num_experts_per_tok": 10,
-        "expert_hidden_dim": 256,
+        "expert_hidden_dim": 4096,
         "expert_latent_dim": 768,
+        "experts_fake_quant": "mxfp4",
     },
+    "converted": {"PackMxfp4RoutedExperts": True},
 }
 
 
@@ -120,7 +123,7 @@ def write_target(
     }
     for key, value in (overrides or {}).items():
         if isinstance(value, dict):
-            params[key].update(value)
+            params.setdefault(key, {}).update(value)
         else:
             params[key] = value
     (path / "params.json").write_text(json.dumps(params))

@@ -2,14 +2,15 @@
 # SPDX-FileCopyrightText: Copyright 2026 NemoChonk GB10 contributors
 """Fused routed-expert prefill step, v6 (production flags) against v7 variants, on a synthetic 512-expert layer.
 
-    csrc_gb10/build.sh fpf fpf6 fpf7
+    csrc_gb10/build.sh fpf fpf6 fpf7 fpf7w
     python csrc_gb10/bench/bench_moe_prefill.py                       # the default sweep, under 2 minutes
     python csrc_gb10/bench/bench_moe_prefill.py --tokens 8192 --v7 slots atomic+pf0:4
 
-Needs ~2.5 GB of GPU memory and no checkpoint. Times are GPU times of the whole step after the slot sort (x
-quantization + kernel + top-k sum), median of --reps. err is the relative Frobenius error of the summed output
-against FP32 activations. A v7 variant is slots | atomic, then any of +x2 (x in two NVFP4 terms), +keep (activation
-scratch evict_last in L2) and +pfA:B (L2 prefetch A chunks ahead for W13, B for W2).
+SW2_SCALE4=1 packs the W2 scales as in production. Needs ~2.5 GB of GPU memory and no checkpoint. Times are GPU times
+of the whole step after the slot sort (x quantization + kernel + top-k sum), median of --reps. err is the relative
+Frobenius error of the summed output against FP32 activations. A v7 variant is slots | atomic, then any of +x2 (x in two
+NVFP4 terms), +keep (activation scratch evict_last in L2), +pfA:B (L2 prefetch A chunks ahead for W13, B for W2) and
++wide (128-slot blocks, needs x2).
 """
 
 import argparse
@@ -37,13 +38,15 @@ DEFAULT += [s.replace("slots", "slots+x2").replace("atomic", "atomic+x2") for s 
 
 def parse(spec):
     base, *mods = spec.split("+")
-    variant, pf = {"slots": 0, "atomic": 1}[base], (0, 0)
+    variant, pf, bm = {"slots": 0, "atomic": 1}[base], (0, 0), 64
     for m in mods:
         if m in ("keep", "x2"):
             variant |= {"keep": 2, "x2": 4}[m]
+        elif m == "wide":
+            bm = 128
         else:
             pf = tuple(int(v) for v in m.removeprefix("pf").split(":"))
-    return variant, pf
+    return variant, pf, bm
 
 
 def gpu_ms(fn, reps, warm_s=0.4):
@@ -75,6 +78,8 @@ def main():
     print(f"{p.name}, sm_{p.major}{p.minor}, {p.multi_processor_count} SMs, L2 {getattr(p, 'L2_cache_size', 0) >> 20} MB")
     t0 = time.time()
     L = Layer(distinct=64)
+    if sw2.SCALE4:
+        L.S2 = sw2.pack_scales(L.S2)
     scales = sw2.v7_scale_max(L.S1, L.S2)
     print(f"layer ready in {time.time() - t0:.0f} s; ms per MoE layer (output error)")
     print(f"{'tokens':>7} {'v6':>16} " + " ".join(f"{v:>16}" for v in args.v7))
@@ -90,15 +95,16 @@ def main():
             moe_fused_mul_sum(inputs=slots.view(M, topk, H), topk_weights=w, topk_ids=ids, outputs=out)
 
         a6 = moe_align_block_size(ids, sw2.fused_bm(), L.E, None, ignore_invalid_experts=True)
-        a7 = moe_align_block_size(ids, sw2.FUSED_V7_BM, L.E, None, ignore_invalid_experts=True)
+        a7 = {bm: moe_align_block_size(ids, bm, L.E, None, ignore_invalid_experts=True) for bm in (64, 128)}
 
         def v6():
             sw2.fused_moe_prefill(x, topk, L.W1, L.S1, L.W2, L.S2, slots, *a6, L.clamp)
             total()
 
-        def v7(variant, pf):
+        def v7(variant, pf, bm):
             sw2.fused_moe_prefill_v7(
-                x, w, L.W1, L.S1, L.W2, L.S2, scales, slots, work, out, *a7, L.clamp, variant=variant, pf=pf)
+                x, w, L.W1, L.S1, L.W2, L.S2, scales, slots, work, out, *a7[bm], L.clamp, variant=variant, pf=pf,
+                bm=bm)
             if not variant & 1:
                 total()
 

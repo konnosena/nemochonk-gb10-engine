@@ -15,6 +15,9 @@ Needs VLLM_ML5_GDP_WY=1, _CONV_FUSE=1, _WY_CPREP=1, _WY_CUDA_RECUR=1.
 VLLM_ML5_GDP_FUSE_WY=1 (default off): behind that projection, prep and recurrence run as one kernel
 (csrc_gb10/wyp/wyf_kernels.cu), with no triangular factors in global memory.
 
+VLLM_ML5_GDP_FUSE_NORM=1 (default off): that kernel also does the gated output norm and writes the output projection's
+MXFP8 input. Needs VLLM_ML5_GATED_HQ=1.
+
 VLLM_ML5_UP_W2_FUSE=1 (default off): the latent up-projection and the shared experts' w2 run as one GEMM over both inputs
 side by side (K = latent + intermediate), so their sum is accumulated in FP32 and the residual write reads one update
 instead of two. The latent RMSNorm writes the GEMM's MXFP8 input. Needs VLLM_ML5_RELU2_MX8=1 and VLLM_ML5_WIDE_DEFER=1.
@@ -46,6 +49,7 @@ logger = init_logger(__name__)
 
 GDP_IN = os.environ.get("VLLM_ML5_GDP_FUSE_IN", "0") == "1"
 GDP_WY = os.environ.get("VLLM_ML5_GDP_FUSE_WY", "0") == "1"
+GDP_NORM = os.environ.get("VLLM_ML5_GDP_FUSE_NORM", "0") == "1"
 W1 = os.environ.get("VLLM_ML5_W1_FUSE", "0") == "1"
 UP_W2 = os.environ.get("VLLM_ML5_UP_W2_FUSE", "0") == "1"
 DECAY_BETA = os.environ.get("VLLM_ML5_DECAY_BETA_FP4", "0") == "1"
@@ -564,14 +568,31 @@ def _libwyf():
         lib = ctypes.CDLL(os.path.join(os.path.dirname(__file__), "wyp", "_wyf_C.so"))
         vp, i, f, ll = ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_longlong
         lib.wyf_launch.argtypes = [
-            vp, ll, ll, vp, ll, vp, ll, i, vp, ll, i, vp, vp, f, i, f, vp, ll,
+            vp, ll, ll, vp, ll, vp, ll, i, vp, ll, i, vp, vp, f, i, f, vp, ll, vp, vp, f, vp, vp,
             vp, ll, ll, vp, vp, vp, i, vp, vp, ll, ll, i, vp]
         _LIBWYF = lib
     return _LIBWYF
 
 
+_NORMED: tuple[int, torch.Tensor, torch.Tensor] | None = None
+
+
+def take_normed(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """The MXFP8 rows and scales that `gdp_prefill` made in place of its output x, once."""
+    global _NORMED
+    normed, _NORMED = _NORMED, None
+    if normed is None:
+        return None
+    assert normed[0] == x.data_ptr()
+    return normed[1:]
+
+
 def gdp_prefill(gdp, metadata, fused: FusedRows, decay, beta_logits, output) -> None:
-    """The delta rule of a batch whose projections `gdp_input` made, then its conv states and checkpoints."""
+    """The delta rule of a batch whose projections `gdp_input` made, then its conv states and checkpoints.
+
+    With GDP_NORM, `output` stays unwritten and gated_hq gets the normed rows from `take_normed`."""
+    global _NORMED
+    from vllm.models.mistral.mistral_large5.nvidia import gated_hq
     from vllm.models.mistral.mistral_large5.nvidia import gdp as gdp_mod
     from vllm.models.mistral.mistral_large5.nvidia import gdp_wy_prefill as wy
 
@@ -606,7 +627,15 @@ def gdp_prefill(gdp, metadata, fused: FusedRows, decay, beta_logits, output) -> 
     states = (ssm_state.data_ptr(), ssm_state.stride(0), ssm_state.stride(1), *seqs,
               ck[0].data_ptr(), ck[1].data_ptr(), ck[1].stride(0), ck[1].stride(1), heads)
     if GDP_WY:
-        rc = _libwyf().wyf_launch(*qk8, *v, *gates, dim_k**-0.5, *out, *states, stream)
+        norm = (None, None, 0.0, None, None)
+        if GDP_NORM and gated_hq.takes_mxfp8(gdp.o_norm, gdp.o_proj):
+            q = x.new_empty((x.shape[0], gdp.output_dim), dtype=torch.float8_e4m3fn)
+            s = x.new_empty((x.shape[0], gdp.output_dim // 32), dtype=torch.uint8)
+            for t in (q, s):
+                t[output.shape[0] :].zero_()
+            norm = (x[:, nqkv:].data_ptr(), gdp.o_norm.weight.data_ptr(), gdp.o_norm.eps, q.data_ptr(), s.data_ptr())
+            _NORMED = (output.data_ptr(), q, s)
+        rc = _libwyf().wyf_launch(*qk8, *v, *gates, dim_k**-0.5, *out, *norm, *states, stream)
         _check(rc, "wyf_launch")
     else:
         n_chunks = -(-output.shape[0] * n_house // wy._BT) + n_seq

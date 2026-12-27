@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.models.mistral.mistral_large5.nvidia import trunk_fused, trunk_mx8, wide_hq
+from vllm.models.mistral.mistral_large5.nvidia import gated_hq, trunk_fused, trunk_mx8, wide_hq
 from vllm.models.mistral.mistral_large5.nvidia.mlp import clamped_relu2_mx8
 
 pytestmark = pytest.mark.skipif(
@@ -20,11 +20,6 @@ pytestmark = pytest.mark.skipif(
 
 HIDDEN = 3072
 ROWS = 1157  # enough for the fused passes, not a multiple of any tile
-
-
-@pytest.fixture(autouse=True)
-def min_tokens(monkeypatch):
-    monkeypatch.setattr(trunk_fused, "MIN_TOKENS", 385)  # below ROWS, or wide_hq takes the Triton path
 
 
 def rand(*shape, seed: int, scale: float = 1.0, dtype=torch.bfloat16) -> torch.Tensor:
@@ -276,18 +271,20 @@ def test_gdp_input_matches_conv_and_norm_of_the_gemm():
 
 
 def test_gdp_prefill_kernels_match_the_delta_rule(monkeypatch):
-    """Prep + recurrence, and the one kernel in their place, against the per-step rule in FP64."""
+    """Prep + recurrence, and the one kernel in their place, against the per-step rule in FP64; then the gated norm's MXFP8
+    rows, from its own kernel and from the one kernel."""
     lengths, slots, resumed = [1, 2, 130, 56, 968], [4, 0, 2, 5, 1], [1, 0, 1, 0, 1]
     offsets, heads = [0, 0, 128, 0, 64], 2
     nqk, nqkv = heads * 512, heads * 704
-    rows = torch.zeros(ROWS, nqkv, dtype=torch.bfloat16, device="cuda")
+    rows = torch.zeros(ROWS, nqkv + heads * 64, dtype=torch.bfloat16, device="cuda")
     unit = torch.nn.functional.normalize(rand(ROWS, 4 * heads, 128, seed=1).float(), dim=-1)
     step = unit.abs().amax(-1, keepdim=True) / 127
     values = (unit / step).round()
     rows.view(torch.int8)[:, :nqk] = values.flatten(1).to(torch.int8)
     rows[:, nqk // 2 : nqk // 2 + 8 * heads].copy_(step[..., 0].contiguous().view(torch.bfloat16))
-    rows[:, nqk:] = rand(ROWS, nqkv - nqk, seed=2)
-    qk, v = (values * step).double(), rows[:, nqk:].double().view(ROWS, heads, 3, 64)
+    rows[:, nqk:nqkv] = rand(ROWS, nqkv - nqk, seed=2)
+    rows[:, nqkv:] = out_gate = rand(ROWS, heads * 64, seed=5)
+    qk, v = (values * step).double(), rows[:, nqk:nqkv].double().view(ROWS, heads, 3, 64)
     logits = rand(ROWS, 4 * heads, seed=3, scale=0.3)
     decay, beta = logits[:, :heads], logits[:, heads:].reshape(ROWS, heads, 3)
     a_log, dt_bias = torch.linspace(0, 2, heads, device="cuda"), torch.linspace(-3, -1, heads, device="cuda")
@@ -315,6 +312,9 @@ def test_gdp_prefill_kernels_match_the_delta_rule(monkeypatch):
                 want_checkpoint[i] = s
         want_state[slots[i]] = s
 
+    norm = SimpleNamespace(
+        weight=rand(heads * 64, seed=6), eps=1e-5, group_size=64, norm_before_gate=False, activation="silu")
+    monkeypatch.setattr(gated_hq, "GATED_HQ", True)
     errors = []
     for one_kernel in (False, True):
         monkeypatch.setattr(trunk_fused, "GDP_WY", one_kernel)
@@ -324,6 +324,7 @@ def test_gdp_prefill_kernels_match_the_delta_rule(monkeypatch):
             local_v_heads=heads, A_log=a_log, dt_bias=dt_bias, decay_lower_bound=-2.0, kv_cache=(None, pool),
             _conv_state_and_weight=lambda: (rows.new_zeros(6, nqkv, 3), None), _exports_checkpoints=True,
             _checkpoint_exporter=SimpleNamespace(export=lambda _, **kw: exported.update(kw)),  # noqa: B023
+            output_dim=heads * 64, o_norm=norm, o_proj=SimpleNamespace(_ml5_hq=(2, 1)),
         )  # fmt: skip
         tail = rows.new_zeros(len(lengths), 3, nqkv)
         trunk_fused.gdp_prefill(gdp, metadata, trunk_fused.FusedRows(rows, tail, None, None), decay, beta, out)
@@ -332,3 +333,15 @@ def test_gdp_prefill_kernels_match_the_delta_rule(monkeypatch):
         errors.append([float((x.double() - y).norm() / y.norm()) for x, y in zip(got, exact, strict=True)])
     for old, new in zip(*errors, strict=True):
         assert old < 0.01 and new < 1.1 * old, errors
+
+    x = want * torch.nn.functional.silu(out_gate.double()).view_as(want)
+    want = (x / (x.square().mean(-1, keepdim=True) + norm.eps).sqrt()).flatten(1) * norm.weight.double()
+    normed = [gated_hq._gated_hq(out.flatten(1), out_gate, norm.weight, norm.eps, 64, 1)[1:]]
+    monkeypatch.setattr(trunk_fused, "GDP_NORM", True)
+    pool.copy_(states)
+    trunk_fused.gdp_prefill(gdp, metadata, trunk_fused.FusedRows(rows, tail, None, None), decay, beta, out)
+    normed.append(trunk_fused.take_normed(out))
+    old, new = (
+        float((q.float().double() * (2.0 ** (s.double() - 127)).repeat_interleave(32, 1) - want).norm() / want.norm()) for q, s in normed
+    )
+    assert old < 0.035 and new < 1.02 * old, (old, new)  # e4m3 rounding alone is about 0.03

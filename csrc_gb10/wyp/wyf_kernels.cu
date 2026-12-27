@@ -6,12 +6,14 @@
 //   (I + L) vn = beta (v - exp(G) kn S^T)                            block forward substitution, 16 steps a block
 //   out = (exp(Gq) qn S^T + M vn) scale,  M = exp(Gq - G) qn kn^T    masked to the steps up to the token
 //   S <- exp(G_last) S + (exp(G_last - G) vn)^T kn
-// Three pairs of warps hand chunks on through a ring of two stages in SMEM:
+// and, for the output projection, the gated norm of out: y = w x / rms(x), x = out silu(gate), in MXFP8.
+// Warps hand chunks on through rings of two stages in SMEM:
 //   load    INT8 q / k, BF16 v and the logits from global memory (into registers, one chunk ahead of the ring), BF16
 //           kn / qn and the scalars to the stage;
 //   solve   -L below the diagonal blocks, the inverses of the 16 x 16 diagonal blocks of I + L, M;
 //   value   the equations above for 16 V columns a warp, V along m: the FP32 accumulators of S and vn, rounded to BF16,
-//           are the next MMA's A operand.
+//           are the next MMA's A operand;
+//   out     (one warp) the gated norm. The blocks of a head's two V halves are a cluster: they swap their sums of squares.
 // The solve is done once per V half.
 #include "../tpf/tpf_common.cuh"
 
@@ -21,7 +23,7 @@ using namespace tpf;
 constexpr int KD = 128, VD = 64, NH = 3, BT = 64;
 constexpr int BV = 32;                  // V columns of a block
 constexpr int QR = 24;                  // q rows of a stage (a chunk owns up to 22 tokens)
-constexpr int VALUE = 0, SOLVE = 2, LOAD = 4, NT = 6 * 32;  // first warps of the roles
+constexpr int VALUE = 0, SOLVE = 2, LOAD = 4, OUT = 6, NT = 7 * 32;  // first warps of the roles
 constexpr int NST = 2;
 
 struct Prm {
@@ -39,8 +41,11 @@ struct Prm {
   float lb;
   int has_lb;
   float scale;
-  __nv_bfloat16* out;  // [T][H][64]
+  __nv_bfloat16* out;  // [T][H][64], without the gated norm
   long long so;
+  const __nv_bfloat16 *gate, *nw;  // [T][H][64], row stride sv; norm weight [H][64]
+  float eps;
+  uint8_t *y, *ys;  // or null: e4m3 [T][H][64], E8M0 [T][H][2]
   float* st;  // [rows][H][64][128]
   long long st_row, st_head;
   const int* sidx;
@@ -63,10 +68,16 @@ struct __align__(16) Stage {
   float el;                             // exp(G_last)
 };
 
+struct __align__(16) Out {
+  __nv_bfloat16 x[QR][BV];
+  float ss[QR];  // sums of squares of the head's other V half
+};
+
 struct __align__(16) Smem {
   Stage st[NST];
+  Out out[NST];
   float d[4][16][17];  // diagonal blocks of L
-  u64 loaded[NST], solved[NST], free[NST];
+  u64 loaded[NST], solved[NST], free[NST], out_full[NST], out_free[NST], ss_full[NST];
 };
 
 __device__ __forceinline__ float exp2a(float x) {
@@ -131,6 +142,7 @@ __device__ __forceinline__ void load_loop(const Prm& p, const Seq& sq, Smem& sm,
     prefetch_l2(row + h * KD, KD);
     prefetch_l2(row + (p.H + h * NH) * KD, NH * KD);
     prefetch_l2(p.v + (sq.bos + t) * p.sv + h * NH * VD, NH * VD * 2);
+    if (p.y != nullptr) prefetch_l2(p.gate + (sq.bos + t) * p.sv + h * VD, VD * 2);
   };
   prefetch(i);
   for (int c = 0; c < sq.chunks; ++c) {
@@ -428,20 +440,86 @@ __device__ __forceinline__ void value_loop(const Prm& p, const Seq& sq, Smem& sm
     }
     mbar_arrive(&sm.free[n]);
 
+    if (use > 0) mbar_wait(&sm.out_free[n], (use - 1) & 1);
 #pragma unroll
     for (int i = 0; i < QR / 8; ++i)
 #pragma unroll
-      for (int e = 0; e < 4; ++e) {
-        const int t = 8 * i + 2 * q + (e & 1);
-        if (t < ch.nq)
-          p.out[(sq.bos + ch.ta + t) * p.so + h * VD + v0 + 8 * (e >> 1)] = __float2bfloat16(o[i][e] * p.scale);
-      }
+      for (int e = 0; e < 4; ++e)
+        sm.out[n].x[8 * i + 2 * q + (e & 1)][16 * warp + r8 + 8 * (e >> 1)] = __float2bfloat16(o[i][e] * p.scale);
+    mbar_arrive(&sm.out_full[n]);
     if (c == ckc) store_state(p.ckst + n_seq * p.ck_row + h * p.ck_head);
   }
   store_state(state);
 }
 
-__global__ void __launch_bounds__(NT, 1) wyf_kernel(const Prm p) {
+__device__ __forceinline__ void out_loop(const Prm& p, const Seq& sq, Smem& sm, int iv, int h) {
+  const int lane = threadIdx.x & 31, r8 = lane >> 2, c0 = 8 * (lane & 3), col = h * VD + iv * BV + c0;
+  const bool norm = p.y != nullptr;
+  float w[8];
+  if (norm) unpack8(w, *reinterpret_cast<const uint4*>(p.nw + col));
+  for (int c = 0; c < sq.chunks; ++c) {
+    const int n = c % NST, use = c / NST;
+    const Chunk ch(c, sq.T);
+    Out& o = sm.out[n];
+    uint4 z[QR / 8], u[QR / 8];
+#pragma unroll
+    for (int i = 0; i < QR / 8; ++i) {
+      z[i] = make_uint4(0u, 0u, 0u, 0u);
+      if (norm && 8 * i + r8 < ch.nq)
+        z[i] = *reinterpret_cast<const uint4*>(p.gate + (sq.bos + ch.ta + 8 * i + r8) * p.sv + col);
+    }
+    mbar_wait(&sm.out_full[n], use & 1);
+#pragma unroll
+    for (int i = 0; i < QR / 8; ++i) u[i] = *reinterpret_cast<const uint4*>(&o.x[8 * i + r8][c0]);
+    mbar_arrive(&sm.out_free[n]);
+    if (!norm) {
+#pragma unroll
+      for (int i = 0; i < QR / 8; ++i)
+        if (8 * i + r8 < ch.nq) *reinterpret_cast<uint4*>(p.out + (sq.bos + ch.ta + 8 * i + r8) * p.so + col) = u[i];
+      continue;
+    }
+    float x[QR / 8][8], ss[QR / 8];
+#pragma unroll
+    for (int i = 0; i < QR / 8; ++i) {
+      float g[8];
+      unpack8(x[i], u[i]);
+      unpack8(g, z[i]);
+      ss[i] = 0.f;
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        x[i][e] *= g[e] * rcpa(1.f + expa(-g[e]));
+        ss[i] = __fmaf_rn(x[i][e], x[i][e], ss[i]);
+      }
+      ss[i] += __shfl_xor_sync(0xffffffffu, ss[i], 1);
+      ss[i] += __shfl_xor_sync(0xffffffffu, ss[i], 2);
+      if (c0 == 0) store_at(&o.ss[8 * i + r8], iv ^ 1, ss[i]);
+    }
+    if (c0 == 0) mbar_arrive_at(&sm.ss_full[n], iv ^ 1);
+    mbar_wait_cluster(&sm.ss_full[n], use & 1);
+#pragma unroll
+    for (int i = 0; i < QR / 8; ++i) {
+      const float f = rsqrta((ss[i] + o.ss[8 * i + r8]) * (1.f / VD) + p.eps);
+      float am = 0.f, inv;
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        x[i][e] *= f * w[e];
+        am = fmaxf(am, fabsf(x[i][e]));
+      }
+      am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+      am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+      if (8 * i + r8 >= ch.nq) continue;
+      const long long row = (sq.bos + ch.ta + 8 * i + r8) * p.H;
+      const uint32_t e8 = mx8_scale(am, inv);
+      const float(&v)[8] = x[i];
+      *reinterpret_cast<uint2*>(p.y + row * VD + col) =
+          make_uint2(e4m3x2(v[0] * inv, v[1] * inv) | (e4m3x2(v[2] * inv, v[3] * inv) << 16),
+                     e4m3x2(v[4] * inv, v[5] * inv) | (e4m3x2(v[6] * inv, v[7] * inv) << 16));
+      if (c0 == 0) p.ys[row * 2 + col / 32] = static_cast<uint8_t>(e8);
+    }
+  }
+}
+
+__global__ void __cluster_dims__(VD / BV, 1, 1) __launch_bounds__(NT, 1) wyf_kernel(const Prm p) {
   extern __shared__ __align__(16) uint8_t raw[];
   Smem& sm = *reinterpret_cast<Smem*>(raw);
   const int iv = blockIdx.x, h = blockIdx.y, n = blockIdx.z, warp = threadIdx.x >> 5;
@@ -458,10 +536,14 @@ __global__ void __launch_bounds__(NT, 1) wyf_kernel(const Prm p) {
       mbar_init(&sm.loaded[i], 64);
       mbar_init(&sm.solved[i], 64);
       mbar_init(&sm.free[i], 64);
+      mbar_init(&sm.out_full[i], 64);
+      mbar_init(&sm.out_free[i], 32);
+      mbar_init(&sm.ss_full[i], 8);
     }
   }
-  __syncthreads();
-  if (warp >= LOAD) load_loop(p, sq, sm, iv, h);
+  cluster_sync();
+  if (warp >= OUT) out_loop(p, sq, sm, iv, h);
+  else if (warp >= LOAD) load_loop(p, sq, sm, iv, h);
   else if (warp >= SOLVE) solve_loop(sq, sm);
   else value_loop(p, sq, sm, iv, h, n);
 }
@@ -470,11 +552,13 @@ __global__ void __launch_bounds__(NT, 1) wyf_kernel(const Prm p) {
 
 extern "C" {
 
+// out: the BF16 outputs; or, with y / ys, not written: the gated norm goes there
 int wyf_smem() { return static_cast<int>(sizeof(Smem)); }
 
 int wyf_launch(const void* q8, long long s8, long long q8s, const void* v, long long sv, const void* dec, long long sd,
                int dec_f32, const void* bl, long long sb, int bl_f32, const void* a_log, const void* dt_bias, float lb,
-               int has_lb, float scale, void* out, long long so, void* st, long long st_row, long long st_head,
+               int has_lb, float scale, void* out, long long so, const void* gate, const void* nw, float eps, void* y,
+               void* ys, void* st, long long st_row, long long st_head,
                const void* sidx, const void* has, const void* cu, int N, const void* ck, void* ckst, long long ck_row,
                long long ck_head, int H, void* stream) {
   static const cudaError_t attr =
@@ -488,6 +572,8 @@ int wyf_launch(const void* q8, long long s8, long long q8s, const void* v, long 
   p.a_log = static_cast<const float*>(a_log); p.dt_bias = static_cast<const float*>(dt_bias);
   p.lb = lb; p.has_lb = has_lb; p.scale = scale;
   p.out = static_cast<__nv_bfloat16*>(out); p.so = so;
+  p.gate = static_cast<const __nv_bfloat16*>(gate); p.nw = static_cast<const __nv_bfloat16*>(nw); p.eps = eps;
+  p.y = static_cast<uint8_t*>(y); p.ys = static_cast<uint8_t*>(ys);
   p.st = static_cast<float*>(st); p.st_row = st_row; p.st_head = st_head;
   p.sidx = static_cast<const int*>(sidx); p.has = static_cast<const uint8_t*>(has); p.cu = static_cast<const int*>(cu);
   p.ck = static_cast<const int*>(ck); p.ckst = static_cast<float*>(ckst); p.ck_row = ck_row; p.ck_head = ck_head;

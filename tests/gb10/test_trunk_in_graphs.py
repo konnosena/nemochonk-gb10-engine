@@ -18,7 +18,9 @@ from safetensors.torch import save_file
 
 from tests.gb10.test_drafter_inputs import ROOT, params, pytestmark  # noqa: F401
 
-FLAGS = ("GDP_FUSE_IN", "WIDE_S8", "W1_FUSE", "UP_W2_FUSE", "DECAY_BETA_FP4", "ROUTER_MX8")
+FLAGS = (
+    "GDP_FUSE_IN", "GDP_FUSE_WY", "GDP_FUSE_NORM", "WIDE_S8", "W1_FUSE", "UP_W2_FUSE", "DECAY_BETA_FP4", "ROUTER_MX8",
+)  # fmt: skip
 PATTERN = "*M-MEM-"
 WIDEST_GRAPH = 384
 # Lengths of the prompts of one step; the capture runs on other numbers of sequences.

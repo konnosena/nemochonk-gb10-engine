@@ -10,6 +10,8 @@
 #     scripts/serve_gb10.sh                       # foreground (Ctrl-C stops it)
 #   DETACH=1 ... scripts/serve_gb10.sh            # background container; waits until ready, then warms up
 #   scripts/serve_gb10.sh --some-vllm-flag ...    # extra arguments are passed to `vllm serve`
+#   SPEC=dflash2 DFLASH_DIR=~/models/NemoChonk-Nano-95B-A7B-DFlash2 ... scripts/serve_gb10.sh
+#                                                 # block drafter instead of the MTP one (not yet measured on GB10)
 set -euo pipefail
 ENGINE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
@@ -19,7 +21,11 @@ DRAFTER_DIR=${DRAFTER_DIR:-$HOME/models/nemochonk-nano-ja-mtp-drafter}  # drafte
 WORK_DIR=${WORK_DIR:-$HOME/nemochonk-gb10}       # venv (from install_gb10.sh), caches, logs
 PORT=${PORT:-8080}
 HOST=${HOST:-127.0.0.1}                          # 0.0.0.0 = reachable from the network (the API has no authentication)
-SPEC=${SPEC:-1}                                  # 1 = speculative decoding with the drafter, 0 = off
+SPEC=${SPEC:-1}                                  # speculative decoding: 1 = MTP drafter, dflash2 = DFlash2 drafter, 0 = off
+DFLASH_DIR=${DFLASH_DIR:-$HOME/models/NemoChonk-Nano-95B-A7B-DFlash2}  # DFlash2 drafter (SPEC=dflash2 only)
+DFLASH_K=${DFLASH_K:-15}                         # SPEC=dflash2: draft tokens per step (1-15); 7 needs less than half the state memory
+DFLASH_INT4=${DFLASH_INT4:-1}                    # SPEC=dflash2: 1 = INT4 drafter MLPs (same acceptance, faster drafting), 0 = BF16
+DFLASH_VOCAB=${DFLASH_VOCAB:-}                   # SPEC=dflash2: draft vocabulary json for a smaller draft head (acceptance unmeasured); empty = full head
 # KV_BYTES                                       # KV cache pool in bytes; unset = tested size (below), empty = vLLM auto
 MIN_P=${MIN_P-0.005}                             # default min_p for requests that do not set it; empty = vLLM default (off)
 MOE_PRUNE=${MOE_PRUNE:-1}                        # 1 = decode-time routed-expert pruning (approximate), 0 = exact top-10
@@ -37,8 +43,18 @@ MAXBATCHED=12288
 GMU=0.88                                         # do not raise: start-up can run out of memory
 # draft tokens per step by number of running requests: 1 -> K=2, 2-12 -> K=1, >= 13 -> no drafting
 SPEC_CFG='{"method":"mtp","num_speculative_tokens":2,"num_speculative_tokens_per_batch_size":[[1,1,2],[2,12,1],[13,1024,0]]}'
+# DFlash2 proposes DFLASH_K tokens in one pass; adaptive verification picks how many of them the target checks. Every
+# request holds a recurrent state per draft token, hence fewer requests. The drafter is trained to match the target's
+# T=1 distribution, so sampled requests also sample their drafts. The target and the drafter have different config and
+# weight formats.
+DFLASH_CFG='{"method":"dflash","model":"/dflash","num_speculative_tokens":'$DFLASH_K',"num_speculative_tokens_per_batch_size":[[1,12,'$DFLASH_K'],[13,1024,0]],"enable_adaptive_verification":true,"draft_sample_method":"probabilistic","kv_cache_dtype":"auto","draft_load_config":{"load_format":"safetensors"}}'
+DFLASH_MAXSEQS=32
 if [ -z "${KV_BYTES+x}" ]; then
-  if [ "$SPEC" = "1" ]; then KV_BYTES=41666288693; else KV_BYTES=43813772341; fi   # the drafter layer takes 2 GiB
+  case "$SPEC" in
+    1) KV_BYTES=41666288693 ;;                   # the drafter layer takes 2 GiB
+    dflash2) KV_BYTES=40592546869 ;;             # drafter weights, draft distributions, state buffers: 3 GiB
+    *) KV_BYTES=43813772341 ;;
+  esac
 fi
 DISABLED_KERNELS="FlashInferCutedslMxfp8LinearKernel,FlashInferCutlassMxfp8LinearKernel,MarlinMxfp8LinearKernel,B12xNvFp4W4A16LinearKernel,FlashInferCuteDslNvFp4W4A16LinearKernel,MarlinNvFp4LinearKernel,MarlinLinearKernel,ConchLinearKernel,CutlassW4A8LinearKernel,MacheteLinearKernel,B12xMxfp8LinearKernel,EmulationMxfp8LinearKernel"
 
@@ -50,6 +66,7 @@ for so in sw2/_sw2_C.so sw2/_sw2p_C.so sw2/_fpf_C.so sw2/_fpf6_C.so fidx/_fidx_C
   [ -f "$NV/$so" ] || { echo "missing kernel library $so; run csrc_gb10/build.sh"; exit 1; }
 done
 SPEC_ARGS=(); SPEC_ENV=(); DRAFTER_MOUNT=()
+case "$SPEC" in 0|1|dflash2) ;; *) echo "SPEC=$SPEC: expected 1, dflash2 or 0"; exit 1 ;; esac
 if [ "$SPEC" = "1" ]; then
   [ -f "$DRAFTER_DIR/$DRAFTER_FILE" ] && [ -f "$DRAFTER_DIR/$DRAFT_VOCAB_FILE" ] || {
     echo "DRAFTER_DIR=$DRAFTER_DIR needs $DRAFTER_FILE and $DRAFT_VOCAB_FILE (or run with SPEC=0)"; exit 1; }
@@ -61,6 +78,21 @@ if [ "$SPEC" = "1" ]; then
     -e VLLM_ML5_FC3TAP_INT4=1 -e VLLM_ML5_MTP_PRUNE=1 -e VLLM_ML5_MTP_QPRUNE=1 -e VLLM_ML5_MTP_TWIN=1
     -e VLLM_ML5_MTP_TAPS_FUSED=1 -e VLLM_ML5_MTP_SHORTCUT_PRE=1
   )
+elif [ "$SPEC" = "dflash2" ]; then
+  [ -f "$DFLASH_DIR/config.json" ] && [ -f "$DFLASH_DIR/model.safetensors" ] || {
+    echo "DFLASH_DIR=$DFLASH_DIR needs config.json and model.safetensors (or run with SPEC=1 or SPEC=0)"; exit 1; }
+  grep -q DFlash2DraftModel "$DFLASH_DIR/config.json" || {
+    echo "DFLASH_DIR=$DFLASH_DIR does not hold a DFlash2 drafter (architecture DFlash2DraftModel)"; exit 1; }
+  MAXSEQS=$DFLASH_MAXSEQS
+  DRAFTER_MOUNT=(-v "$DFLASH_DIR":/dflash:ro)
+  SPEC_ARGS=(--speculative-config "$DFLASH_CFG" --config-format auto --performance-mode interactivity)
+  SPEC_ENV=(-e VLLM_DFLASH_WINDOW_SKIP=1 -e VLLM_SPEC_SKIP_K0=1 -e VLLM_ADAPTIVE_VERIFICATION_PROFILE_RANDOM=1
+    -e VLLM_DFLASH_INT4="$DFLASH_INT4")
+  if [ -n "$DFLASH_VOCAB" ]; then
+    [ -f "$DFLASH_VOCAB" ] || { echo "DFLASH_VOCAB=$DFLASH_VOCAB does not exist"; exit 1; }
+    DRAFTER_MOUNT+=(-v "$DFLASH_VOCAB":/draft_vocab.json:ro)
+    SPEC_ENV+=(-e VLLM_ML5_DRAFT_VOCAB=/draft_vocab.json -e VLLM_DFLASH_DRAFT_VOCAB=1)
+  fi
 fi
 GEN_ARGS=()
 if [ -n "$MIN_P" ]; then GEN_ARGS=(--override-generation-config "{\"min_p\": $MIN_P}"); fi

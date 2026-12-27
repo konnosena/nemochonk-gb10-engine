@@ -30,6 +30,7 @@ from vllm.model_executor.layers.mamba.overflow_states import (
     OverflowStates,
 )
 from vllm.models.mistral.mistral_large5.nvidia.gdp import MistralGDPAttention
+from vllm.sampling_params import StructuredOutputsParams
 from vllm.v1.request import Request
 from vllm.v1.spec_decode.copy_drafts import (
     MAX_COPY_BATCH,
@@ -37,6 +38,8 @@ from vllm.v1.spec_decode.copy_drafts import (
     CopyPlanner,
     assign_overflow_rows,
 )
+from vllm.v1.structured_output import StructuredOutputManager
+from vllm.v1.structured_output.backend_types import StructuredOutputGrammar
 from vllm.v1.worker.gpu.model_states import mamba_hybrid
 from vllm.v1.worker.gpu.spec_decode.copy_drafts import CopyDrafter
 
@@ -197,6 +200,66 @@ def test_scores_match_target(recurrent_engine, target_scores, concurrent):
 
     lengths = [b - a for a, b in zip(before, accepted_lengths(engine))] + [0]
     assert all(a > b for a, b in zip(lengths, lengths[1:])), lengths
+
+
+class OnlyText(StructuredOutputGrammar):
+    """Allows one text, token by token."""
+
+    def __init__(self, text: list[int]):
+        self.text = text
+        self.position = 0
+
+    def accept_tokens(self, request_id: str, tokens: list[int]) -> bool:
+        if self.validate_tokens(tokens) != tokens:
+            return False
+        self.position += len(tokens)
+        return True
+
+    def validate_tokens(self, tokens: list[int]) -> list[int]:
+        allowed = self.text[self.position :]
+        same = [a == b for a, b in zip(tokens, allowed)] + [False]
+        return tokens[: same.index(False)]
+
+    def rollback(self, num_tokens: int) -> None:
+        self.position -= num_tokens
+
+    def fill_bitmask(self, bitmask: torch.Tensor, batch_index: int) -> None:
+        allowed = torch.zeros(bitmask.shape[1] * 32, dtype=torch.bool)
+        allowed[self.text[self.position : self.position + 1]] = True
+        bits = allowed.view(-1, 32) * (1 << torch.arange(32))
+        bitmask[batch_index] = bits.sum(dim=1).to(torch.int32)
+
+    def is_terminated(self) -> bool:
+        return self.position == len(self.text)
+
+    def reset(self) -> None:
+        self.position = 0
+
+
+def test_copies_follow_a_grammar(engine, monkeypatch):
+    """Chat requests of this model always carry one."""
+
+    def grammar_init(self, request: Request) -> None:
+        text = OUTPUTS[int(request.sampling_params.structured_outputs.grammar)]
+        request.structured_output_request.grammar = OnlyText(text)
+
+    # The small target has no tokenizer to compile a real grammar with.
+    monkeypatch.setattr(SamplingParams, "_validate_structured_outputs", lambda *_: None)
+    monkeypatch.setattr(StructuredOutputManager, "grammar_init", grammar_init)
+    params = [
+        SamplingParams(
+            temperature=0,
+            max_tokens=len(output),
+            ignore_eos=True,
+            detokenize=False,
+            structured_outputs=StructuredOutputsParams(grammar=str(i)),
+        )
+        for i, output in enumerate(OUTPUTS)
+    ]
+    before = accepted_lengths(engine)
+    results = generate(engine, PROMPTS, params)
+    assert [list(r.outputs[0].token_ids) for r in results] == OUTPUTS
+    assert accepted_lengths(engine)[NUM_COPIES - 1] > before[NUM_COPIES - 1]
 
 
 def test_requests_hold_only_the_states_of_the_drafter(engine):

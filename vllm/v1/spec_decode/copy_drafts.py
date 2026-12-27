@@ -105,7 +105,6 @@ class CopyPlanner:
         for request in requests:
             if (
                 num_wide < MAX_COPY_REQS
-                and not request.use_structured_output
                 and not self._may_cross_state_block(request)
                 and self._repeats_itself(request)
             ):

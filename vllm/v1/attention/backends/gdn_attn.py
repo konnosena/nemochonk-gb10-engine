@@ -41,6 +41,7 @@ from vllm.v1.attention.backends.utils import (
     split_decodes_and_prefills,
 )
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
+from vllm.v1.spec_decode.copy_drafts import assign_overflow_rows
 
 # FlashInfer's GDN prefill emits states every N tokens, N a multiple of its
 # 64-token chunk, so checkpoint offsets must be multiples of 64.
@@ -183,6 +184,9 @@ class GDNAttentionMetadata:
     non_spec_token_indx: torch.Tensor | None = None
 
     num_accepted_tokens: torch.Tensor | None = None  # shape: [batch,]
+    # Set when a window may have more tokens than state slots: the part of
+    # `OverflowStates` for each window, -1 for the windows that fit.
+    overflow_rows: torch.Tensor | None = None  # shape: [batch,]
     uniform_spec_sequence_length: int | None = None  # None for ragged batches
 
     # ReplaySSM standard decode: per-row ring cursor and flush flag. The first
@@ -272,9 +276,11 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
 
         if self.speculative_config:
             assert self.speculative_config.num_speculative_tokens is not None
-            self.num_spec: int = vllm_config.num_spec_tokens_for_verification
+            self.num_spec: int = vllm_config.num_spec_tokens_with_state
+            self.max_window = 1 + vllm_config.num_spec_tokens_for_verification
         else:
             self.num_spec = 0
+            self.max_window = 1
         self.use_spec_decode: bool = self.num_spec > 0
         self._init_reorder_batch_threshold(1, self.use_spec_decode)
 
@@ -293,7 +299,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             self.mamba_aligned_state_indices: torch.Tensor | None = None
 
         self.decode_cudagraph_max_bs: int = (
-            self.vllm_config.scheduler_config.max_num_seqs * (self.num_spec + 1)
+            self.vllm_config.scheduler_config.max_num_seqs * self.max_window
         )
         if self.compilation_config.max_cudagraph_capture_size is not None:
             self.decode_cudagraph_max_bs = min(
@@ -317,12 +323,12 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             device=device,
         )
         self.spec_token_indx: torch.Tensor = torch.empty(
-            (self.decode_cudagraph_max_bs * (self.num_spec + 1),),
+            (self.decode_cudagraph_max_bs * self.max_window,),
             dtype=torch.int32,
             device=device,
         )
         self.non_spec_token_indx: torch.Tensor = torch.empty(
-            (self.decode_cudagraph_max_bs * (self.num_spec + 1),),
+            (self.decode_cudagraph_max_bs * self.max_window,),
             dtype=torch.int32,
             device=device,
         )
@@ -337,6 +343,11 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             device=device,
         )
         self.num_accepted_tokens: torch.Tensor = torch.empty(
+            (self.decode_cudagraph_max_bs,),
+            dtype=torch.int32,
+            device=device,
+        )
+        self.overflow_rows: torch.Tensor = torch.empty(
             (self.decode_cudagraph_max_bs,),
             dtype=torch.int32,
             device=device,
@@ -460,6 +471,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             )
 
         uniform_spec_sequence_length = None
+        overflow_rows: torch.Tensor | None = None
         spec_sequence_masks_cpu: torch.Tensor | None = None
         if not self.use_spec_decode or num_decode_draft_tokens_cpu is None:
             spec_sequence_masks = None
@@ -556,7 +568,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
 
             if num_prefills == 0 and num_decodes == 0:
                 spec_token_size = min(
-                    num_spec_decodes * (self.num_spec + 1),
+                    num_spec_decodes * self.max_window,
                     query_start_loc_cpu[-1].item(),
                 )
                 spec_token_indx = torch.arange(
@@ -625,6 +637,21 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                     query_lens_cpu[non_spec_sequence_masks_cpu],
                     dim=0,
                     out=non_spec_query_start_loc_cpu[1:],
+                )
+
+            # A graph for longer windows replays with any shorter ones.
+            max_window = (
+                m.max_query_len
+                if num_prefills == 0 and num_decodes == 0
+                else int(spec_query_lens_cpu.max())
+            )
+            if self.num_spec + 1 < max_window <= self.max_window:
+                overflow_rows = async_tensor_h2d(
+                    assign_overflow_rows(
+                        spec_query_lens_cpu.tolist(), self.num_spec + 1
+                    ),
+                    query_start_loc.device,
+                    torch.int32,
                 )
 
             assert num_accepted_tokens is not None
@@ -837,6 +864,13 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             num_accepted_tokens = self.num_accepted_tokens[:batch_size]
             num_accepted_tokens[num_spec_decodes:].fill_(1)
 
+            if overflow_rows is not None:
+                self.overflow_rows[:num_spec_decodes].copy_(
+                    overflow_rows, non_blocking=True
+                )
+                overflow_rows = self.overflow_rows[:batch_size]
+                overflow_rows[num_spec_decodes:].fill_(-1)
+
         if self._stage_decode(num_prefills, num_decodes, num_spec_decodes):
             self.non_spec_state_indices_tensor[:num_decodes].copy_(
                 non_spec_state_indices_tensor, non_blocking=True
@@ -881,6 +915,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             spec_token_indx=spec_token_indx,
             non_spec_token_indx=non_spec_token_indx,
             num_accepted_tokens=num_accepted_tokens,
+            overflow_rows=overflow_rows,
             uniform_spec_sequence_length=uniform_spec_sequence_length,
             write_pos_d=write_pos_d,
             is_flush_d=is_flush_d,
@@ -992,7 +1027,10 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             f"cudagraph capture sizes ({self.decode_cudagraph_max_bs})."
         )
 
-        num_accepted_tokens = torch.diff(m.query_start_loc)
+        # The state to start from is in one of the slots, however long the window.
+        num_accepted_tokens = torch.diff(m.query_start_loc).clamp_(
+            max=self.num_spec + 1
+        )
         num_decode_draft_tokens_cpu = torch.diff(m.query_start_loc_cpu).sub_(1)
         assert num_decode_draft_tokens_cpu.shape == num_accepted_tokens.shape
 

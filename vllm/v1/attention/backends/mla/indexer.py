@@ -1069,6 +1069,10 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             self.vllm_config.speculative_config
             and self.vllm_config.speculative_config.enable_adaptive_verification
         )
+        self.use_copy_drafts = bool(
+            self.vllm_config.speculative_config
+            and self.vllm_config.speculative_config.copy_min_match
+        )
         self.indexer_uses_fp4 = dsa_indexer_uses_fp4(self.vllm_config)
         # Plan prefill chunks for the fused MQA+top-k kernel (not bounded by
         # the logits budget). v4.1 candidate selection is not excluded: its
@@ -1784,7 +1788,11 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             min_decode_len = int(decode_lens_cpu.min().item())
             write_is_uniform = min_decode_len == max_decode_len
             next_n = 1 + self.num_speculative_tokens
-            if self.use_adaptive_verification:
+            if self.use_adaptive_verification or (
+                self.use_copy_drafts
+                and num_prefills == 0
+                and common_attn_metadata.max_query_len > max_decode_len
+            ):
                 # Varlen FULL graphs are captured by distributing the graph's
                 # token bucket over as many one-token dummy requests as
                 # possible. Runtime adaptive budgets can put up to next_n

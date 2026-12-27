@@ -5,6 +5,8 @@ import vllm.envs as envs
 from vllm.platforms import current_platform
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.spec_decode.copy_drafts import CopyPlanner
 
 
 class AsyncScheduler(Scheduler):
@@ -14,6 +16,21 @@ class AsyncScheduler(Scheduler):
         self.decode_stagger = self.parallel_config.pipeline_parallel_size
         if current_platform.is_xpu() and not envs.VLLM_XPU_PP_MICROBATCH:
             self.decode_stagger = 1
+        self.copy_planner: CopyPlanner | None = None
+        speculative_config = self.vllm_config.speculative_config
+        if speculative_config is not None and speculative_config.copy_min_match:
+            managers = self.kv_cache_manager.coordinator.single_type_managers
+            self.copy_planner = CopyPlanner(
+                self.num_spec_tokens,
+                speculative_config.max_drafter_tokens,
+                speculative_config.copy_min_match,
+                [m.block_size for m in managers if isinstance(m, MambaManager)],
+            )
+
+    def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+        if self.copy_planner is not None:
+            self.copy_planner.widen(self.running, sum(self.get_request_counts()))
+        return super().schedule(throttle_prefills)
 
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
         super()._update_after_schedule(scheduler_output)

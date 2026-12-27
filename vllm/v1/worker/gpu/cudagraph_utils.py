@@ -46,6 +46,7 @@ from vllm.utils.torch_utils import current_stream
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.hisparse.binding import unbind_hisparse_caches
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.spec_decode.copy_drafts import MAX_COPY_BATCH
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
@@ -356,6 +357,20 @@ class CudaGraphManager:
                 ubatch_desc = self._maybe_ubatch_twin(desc)
                 if ubatch_desc is not None:
                     decode_descs.append(ubatch_desc)
+            if self.decode_query_len > 1:
+                for num_tokens, num_active_loras in product(
+                    self.vllm_config.get_copy_decode_cudagraph_token_sizes(),
+                    self.lora_capture_cases,
+                ):
+                    token_keyed_descs.append(
+                        BatchExecutionDescriptor(
+                            cg_mode=decode_mode,
+                            num_tokens=num_tokens,
+                            num_reqs=min(num_tokens, self.max_num_reqs, MAX_COPY_BATCH),
+                            max_query_len=self.decode_query_len,
+                            num_active_loras=num_active_loras,
+                        )
+                    )
 
         for num_tokens, num_active_loras in product(
             prefill_sizes, self.lora_capture_cases

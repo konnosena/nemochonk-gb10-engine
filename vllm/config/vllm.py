@@ -743,6 +743,18 @@ class VllmConfig:
         return self.num_speculative_tokens
 
     @property
+    def num_spec_tokens_with_state(self) -> int:
+        """Draft positions with a recurrent-state slot of their own in every
+        request. Copied drafts past them go to `OverflowStates`."""
+        speculative_config = self.speculative_config
+        if (
+            speculative_config is not None
+            and speculative_config.copy_min_match is not None
+        ):
+            return speculative_config.max_drafter_tokens
+        return self.num_spec_tokens_for_verification
+
+    @property
     def num_scheduled_spec_tokens(self) -> int:
         """Draft tokens the speculator requests and the target can verify."""
         speculative_config = self.speculative_config
@@ -850,11 +862,38 @@ class VllmConfig:
             vllm_num_speculative_tokens=self.num_speculative_tokens,
         )
         # By ascending batch size, so each query length keeps its widest batch.
-        return {
+        query_lens = {
             k + num_new_sampled_tokens: batch_size
             for batch_size, k in enumerate(dense_schedule)
             if batch_size > 0
         }
+        if speculative_config.copy_min_match is not None:
+            # A request running alone that verifies copied drafts.
+            query_lens[decode_query_len] = 1
+        return query_lens
+
+    def get_copy_decode_cudagraph_token_sizes(self) -> list[int]:
+        """Token counts of the FULL graphs for decode batches in which some requests
+        verify copied drafts and the others the drafter's (`copy_min_match`)."""
+        speculative_config = self.speculative_config
+        if speculative_config is None or speculative_config.copy_min_match is None:
+            return []
+        from vllm.v1.spec_decode.copy_drafts import MAX_COPY_BATCH, MAX_COPY_REQS
+
+        num_drafts = self.num_spec_tokens_for_verification
+        by_query_len = self.get_decode_cudagraph_query_lens(1 + num_drafts)
+        most = max(
+            (
+                min(max_reqs, MAX_COPY_BATCH) * query_len
+                + MAX_COPY_REQS * (1 + num_drafts - query_len)
+                for query_len, max_reqs in by_query_len.items()
+                if max_reqs > 1 and query_len > 1
+            ),
+            default=0,
+        )
+        # From one request with copies and one with a single draft.
+        least = 1 + num_drafts + 2
+        return [n for n in range(4, most + 4, 4) if n >= least]
 
     def get_draft_decode_cudagraph_request_sizes(self) -> list[int]:
         """Request counts of the FULL graphs of one-token draft decodes (see
@@ -1269,6 +1308,21 @@ class VllmConfig:
             and draft.enable_expert_parallel
         ):
             draft.all2all_backend = self.parallel_config.all2all_backend
+
+    def _verify_copy_drafts(self) -> None:
+        speculative_config = self.speculative_config
+        if speculative_config is None or speculative_config.copy_min_match is None:
+            return
+        parallel_config = self.parallel_config
+        if (
+            parallel_config.world_size_across_dp > 1
+            or not self.scheduler_config.async_scheduling
+            or not self.cache_config.enable_prefix_caching
+        ):
+            raise ValueError(
+                "copy_min_match needs a single GPU, async scheduling and prefix "
+                "caching."
+            )
 
     def _maybe_disable_dynamic_sd_for_data_parallel(self) -> None:
         speculative_config = self.speculative_config
@@ -2179,6 +2233,7 @@ class VllmConfig:
             cc.custom_ops.append("+rotary_embedding")
 
         self._maybe_disable_dynamic_sd_for_data_parallel()
+        self._verify_copy_drafts()
 
         if (
             self.attention_config.sparse_mla_prefill_workspace_factor is None
@@ -3089,11 +3144,15 @@ class VllmConfig:
         else:
             # The request counts each target query length rounds the shared sizes
             # up to within the shared bound.
+            query_lens = set(target_query_lens)
+            if self.get_copy_decode_cudagraph_token_sizes():
+                # That of copied drafts has graphs of its own.
+                query_lens.discard(self.uniform_decode_query_len)
             decode_sizes = sorted(
                 {
                     min(cdiv(s, q), max_num_seqs)
                     for s in shared_sizes
-                    for q in target_query_lens
+                    for q in query_lens
                     if cdiv(s, q) * q <= shared_max
                 }
             )
@@ -3134,6 +3193,7 @@ class VllmConfig:
                     self.uniform_decode_query_len
                 )
             )
+        token_sizes.update(self.get_copy_decode_cudagraph_token_sizes())
         decode_token_sizes = set(token_sizes)
         token_sizes.update(prefill_sizes)
         # FULL_DECODE_ONLY captures no prefill graph, so prefill sizes would only

@@ -28,6 +28,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import KVCacheGroup
 from vllm.v1.request import Request
+from vllm.v1.spec_decode.copy_drafts import MAX_COPY_BATCH
 from vllm.v1.worker.extensible_kv_cache import (
     ensure_kv_cache_blocks,
     num_committable_kv_blocks,
@@ -716,6 +717,10 @@ def _warmup_kernels(
         model_runner.scheduler_config.max_num_seqs,
         max(prompt_len, decode_query_len),
     )
+    speculative_config = model_runner.speculative_config
+    if speculative_config is not None and speculative_config.copy_min_match:
+        # As in serving, more requests never verify this many drafts each.
+        num_reqs = min(num_reqs, MAX_COPY_BATCH)
     block_tables = getattr(model_runner, "block_tables", None)
     null_blocks = block_tables is not None and (
         block_tables.redirect_writes_to_null_block

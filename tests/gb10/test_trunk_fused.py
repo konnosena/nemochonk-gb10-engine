@@ -272,7 +272,7 @@ def test_gdp_input_matches_conv_and_norm_of_the_gemm():
 
 def test_gdp_prefill_kernels_match_the_delta_rule(monkeypatch):
     """Prep + recurrence, and the one kernel in their place, against the per-step rule in FP64."""
-    lengths, slots, resumed = [1, 2, 130, 56, 200], [4, 0, 2, 5, 1], [1, 0, 1, 0, 1]
+    lengths, slots, resumed = [1, 2, 130, 56, 968], [4, 0, 2, 5, 1], [1, 0, 1, 0, 1]
     offsets, heads = [0, 0, 128, 0, 64], 2
     nqk, nqkv = heads * 512, heads * 704
     rows = torch.zeros(ROWS, nqkv, dtype=torch.bfloat16, device="cuda")

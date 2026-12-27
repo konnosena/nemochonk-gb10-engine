@@ -675,15 +675,17 @@ _IDX_FUSED_MIN_ROWS = int(__import__("os").environ.get("VLLM_IDX_FUSED_MIN_ROWS"
 _FIDX: list = []
 _IDX_HEADS_ZERO: dict[int, bool] = {}
 # VLLM_IDX_ONEPASS=1 (round 8): single logits pass (fidx_topk1). A strided pre-pass over every
-# STRIDE-th key sets a per-row floor (the MULT * topk / STRIDE-th best sampled bin); the full pass keeps the keys at or
-# above the floor in a [rows, CAPC] candidate list and selects the exact top-k from it, so the second logits pass
-# (EMIT) goes away. Rows whose floor holds fewer than topk keys or more than CAPC go through the old passes (gated).
+# STRIDE-th key sets two bounds per row: the MULT * topk / STRIDE-th best sampled bin and the SURE * topk / STRIDE-th.
+# The full pass writes the keys above the second one out, keeps those between the two in a list of CAPC entries and
+# selects the rest of the exact top-k from it, so the second logits pass (EMIT) goes away. Rows where the bounds hold too
+# few or too many keys go through the old passes (gated).
 # Used when the chunk has at least MIN_KEYS keys (below that the list select costs more than the pass it saves).
 _IDX_ONEPASS = __import__("os").environ.get("VLLM_IDX_ONEPASS", "0") == "1"
 _IDX_ONEPASS_MIN_KEYS = int(__import__("os").environ.get("VLLM_IDX_ONEPASS_MIN_KEYS", "16384"))
 _IDX_ONEPASS_CAPC = int(__import__("os").environ.get("VLLM_IDX_ONEPASS_CAPC", "6144"))
 _IDX_ONEPASS_STRIDE = int(__import__("os").environ.get("VLLM_IDX_ONEPASS_STRIDE", "16"))
 _IDX_ONEPASS_MULT = float(__import__("os").environ.get("VLLM_IDX_ONEPASS_MULT", "1.5"))
+_IDX_ONEPASS_SURE = float(__import__("os").environ.get("VLLM_IDX_ONEPASS_SURE", "0.6"))
 _IDX_ONEPASS_STATS = __import__("os").environ.get("VLLM_IDX_ONEPASS_STATS", "0") == "1"
 _IDX_ONEPASS_ACC = [0, 0, 0]  # calls, rows, redo rows (STATS only)
 
@@ -708,10 +710,11 @@ def _fidx_lib():
             lib.fidx_cap.restype = ci
             lib.fidx_stw.restype = ci
             lib.cap, lib.stw = lib.fidx_cap(), lib.fidx_stw()
-            lib.has_one = hasattr(lib, "fidx_topk1")
+            lib.has_one = hasattr(lib, "fidx_scratch_ints")
             if lib.has_one:
-                lib.fidx_topk1.argtypes = [vp] * 6 + [ci, ci, ci, vp, ci, vp, vp, vp, ci, ci, ci, vp, vp]
+                lib.fidx_topk1.argtypes = [vp] * 6 + [ci, ci, ci, vp, ci, vp, vp, vp, ci, ci, ci, ci, vp]
                 lib.fidx_topk1.restype = ci
+                lib.fidx_scratch_ints.argtypes, lib.fidx_scratch_ints.restype = [ci], ctypes.c_longlong
             logger.info("VLLM_IDX_FUSED_TOPK: fused indexer prefill from %s", path)
             if _IDX_ONEPASS:
                 logger.info(
@@ -776,13 +779,13 @@ def _fidx_topk_prefill(
     cand = torch.empty((rows * lib.cap * 2,), dtype=torch.int32, device=q.device)
     if _IDX_ONEPASS and lib.has_one and k.shape[0] >= _IDX_ONEPASS_MIN_KEYS:
         capc = max(_IDX_ONEPASS_CAPC, topk_tokens)
-        cand2 = torch.empty((2 * rows * capc,), dtype=torch.int32, device=q.device)
-        redo = torch.empty((1,), dtype=torch.int32, device=q.device)
+        scratch = torch.empty((lib.fidx_scratch_ints(capc),), dtype=torch.int32, device=q.device)
         rsmp = max(1, int(topk_tokens * _IDX_ONEPASS_MULT / _IDX_ONEPASS_STRIDE))
+        rsure = int(topk_tokens * _IDX_ONEPASS_SURE / _IDX_ONEPASS_STRIDE)
         err = lib.fidx_topk1(
             q4.data_ptr(), w4.data_ptr(), k.data_ptr(), k_scale.data_ptr(), ks.data_ptr(), ke.data_ptr(),
             rows, k.shape[0], topk_tokens, topk_indices.data_ptr(), topk_indices.stride(0),
-            st.data_ptr(), cand.data_ptr(), cand2.data_ptr(), capc, _IDX_ONEPASS_STRIDE, rsmp, redo.data_ptr(),
+            st.data_ptr(), cand.data_ptr(), scratch.data_ptr(), capc, _IDX_ONEPASS_STRIDE, rsmp, rsure,
             torch.cuda.current_stream().cuda_stream,
         )
         if err:
@@ -791,7 +794,7 @@ def _fidx_topk_prefill(
             acc = _IDX_ONEPASS_ACC  # redo rows summed on the device, read every 64 calls
             if not isinstance(acc[2], torch.Tensor):
                 acc[2] = torch.zeros((1,), dtype=torch.int32, device=q.device)
-            acc[2] += redo
+            acc[2] += scratch[-1]
             acc[0] += 1; acc[1] += rows
             if acc[0] % 64 == 0:
                 logger.info("VLLM_IDX_ONEPASS stats: %d calls, %d rows, %d redo rows", acc[0], acc[1], int(acc[2].item()))
@@ -804,6 +807,37 @@ def _fidx_topk_prefill(
     if err:
         raise RuntimeError(f"fidx_topk failed ({err})")
     return True
+
+
+def fused_topk_takes_step(
+    k_cache_prefix: str, q: torch.Tensor, topk_tokens: int, topk_indices_buffer: torch.Tensor
+) -> bool:
+    """Whether sparse_attn_indexer selects the top-k for all of q [rows, heads, 128] with the fused kernels. They read the
+    real heads only and write every entry of a row, so the caller needs neither padded heads nor a cleared buffer."""
+    if (
+        not _IDX_FUSED
+        or q.shape[1:] != (_IDX_FUSED_HEADS, 128)
+        or torch.compiler.is_compiling()
+        or torch.cuda.is_current_stream_capturing()
+        or topk_indices_buffer.shape[1] != topk_tokens
+        or _fidx_lib() is None
+        or mqa_logits_use_mx_scales()
+    ):
+        return False
+    metadata = get_forward_context().attn_metadata
+    md = metadata.get(k_cache_prefix) if isinstance(metadata, dict) else None
+    if not isinstance(md, DeepseekV32IndexerMetadata) or md.num_decodes or md.prefill is None:
+        return False
+    end = 0
+    for chunk in md.prefill.chunks:
+        if (
+            chunk.token_start != end
+            or chunk.token_end - end < _IDX_FUSED_MIN_ROWS
+            or chunk.pcp_deinterleave_idx is not None
+        ):
+            return False
+        end = chunk.token_end
+    return end == q.shape[0] and md.prefill.shardq_gather_indices is None
 
 
 @eager_break_during_capture

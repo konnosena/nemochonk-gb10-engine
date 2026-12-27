@@ -22,7 +22,7 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import get_fp8_min_max
-from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
+from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer, fused_topk_takes_step
 from vllm.models.kimi_k3.common.dsa_cache import (
     KimiK3IndexerBackend,
     SelfAddressedMLASpec,
@@ -662,13 +662,16 @@ class MistralLarge5Indexer(nn.Module):
         k, weights = kw.split([self.head_dim, self.n_heads], dim=-1)
 
         if self.use_fused_fp8:
+            fused_topk = fused_topk_takes_step(
+                self.k_cache.prefix, q, self.topk_tokens, self.topk_indices_buffer
+            )
             q_fp8, weights = torch.ops.vllm.mistral_large5_indexer_q_quant_scale(
                 q,
                 weights,
-                self.n_heads_padded,
+                self.n_heads if fused_topk else self.n_heads_padded,
                 self.weights_scale,
                 self.q_amax_floor,
-                self.topk_indices_buffer,
+                None if fused_topk else self.topk_indices_buffer,
             )
             assert self.k_norm.weight is not None and self.k_norm.bias is not None
             torch.ops.vllm.mistral_large5_indexer_k_norm_cache_write(

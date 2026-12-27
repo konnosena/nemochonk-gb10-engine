@@ -1,48 +1,71 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 NemoChonk GB10 contributors
-"""Recurrent states of verified rows past a request's own slots.
+"""Windows of more verified rows than a request has state slots.
 
 Every request has a state slot for the token it sampled and for each of the
-drafter's tokens. A copied draft is longer. Its first rows use those slots too; the
-others write here, and so does the convolution's longer input window. After
-sampling, `OverflowCommitter` moves the accepted state to the request's last slot,
-so these buffers hold nothing between steps and serve any request.
+drafter's tokens. A copied draft is longer. Its first rows use those slots too. Of
+the others, the layer keeps the updates of the recurrent state (keys, values and
+gates), a fraction of the size of a state, and the inputs of the convolution. After
+sampling, `OverflowCommitter` applies the accepted updates to the state in the
+request's last slot, so these buffers hold nothing between steps and serve any
+request.
 """
 
 import torch
 
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+from vllm.models.mistral.mistral_large5.nvidia.gdp_dec_fused import apply_update
 from vllm.triton_utils import tl, triton
-from vllm.v1.spec_decode.copy_drafts import MAX_COPY_BATCH, MAX_COPY_REQS
+from vllm.v1.spec_decode.copy_drafts import (
+    MAX_COPY_BATCH,
+    MAX_SHARED_COPIES,
+    max_copy_tokens,
+)
 from vllm.v1.worker.mamba_utils import MambaSpecDecodeGPUContext, _memcpy_u64_tiled
 
 _TILES = 16
 
 
 class OverflowStates:
-    """The buffers of one layer. Row 0 of `conv` is unused, as slot 0 of a cache is."""
+    """The buffers of one layer."""
 
     def __init__(
         self,
-        num_overflow_rows: int,
+        num_copies: int,
+        num_slots: int,
         conv_shape: tuple[int, int],
-        recurrent_shape: tuple[int, ...],
+        recurrent_shape: tuple[int, int, int],
+        num_householder: int,
         dtypes: tuple[torch.dtype, ...],
         device: torch.device,
     ):
-        self.recurrent = torch.empty(
-            MAX_COPY_REQS * num_overflow_rows,
-            *recurrent_shape,
-            dtype=dtypes[1],
-            device=device,
-        )
         assert not is_conv_state_dim_first(), "The conv state must be [inputs, dim]"
+        assert dtypes[1] == torch.float32
         conv_len, conv_dim = conv_shape
+        self.num_inputs = conv_len - (num_slots - 1)
+        """Inputs before a token that its convolution needs."""
+        self.num_copies = num_copies
+        self.recurrent_shape = recurrent_shape
+        # A window of `conv` for each request, or one longer window. The first is
+        # unused, as slot 0 of a cache is.
+        num_windows, window_len = self._conv_layout(1)
+        num_inputs = num_windows * window_len
+        num_windows, window_len = self._conv_layout(1 + num_copies)
         self.conv = torch.empty(
-            1 + MAX_COPY_BATCH,
-            conv_len + num_overflow_rows,
+            max(num_inputs, num_windows * window_len),
             conv_dim,
             dtype=dtypes[0],
+            device=device,
+        )
+        num_tokens = max_copy_tokens(num_copies, num_slots - 1)
+        # The convolved queries, keys and values.
+        self.qkv = torch.empty(num_tokens, conv_dim, dtype=dtypes[0], device=device)
+        # Log decay, then the gate of each Householder step.
+        self.gates = torch.empty(
+            num_tokens,
+            recurrent_shape[0],
+            1 + num_householder,
+            dtype=torch.float32,
             device=device,
         )
         self.conv_rows = torch.arange(
@@ -50,29 +73,45 @@ class OverflowStates:
         )
         self.accepted = torch.ones(MAX_COPY_BATCH, dtype=torch.int32, device=device)
 
+    def _conv_layout(self, max_window: int) -> tuple[int, int]:
+        shared = 1 + min(self.num_copies, MAX_SHARED_COPIES)
+        if max_window <= shared:
+            return 1 + MAX_COPY_BATCH, self.num_inputs + shared - 1
+        return 2, self.num_inputs + self.num_copies
+
+    def conv_windows(self, max_window: int) -> torch.Tensor:
+        """`conv` as [windows, inputs, dim] for a step with windows of up to
+        `max_window` tokens."""
+        num_windows, window_len = self._conv_layout(max_window)
+        return self.conv[: num_windows * window_len].unflatten(
+            0, (num_windows, window_len)
+        )
+
     def load_history(
         self,
         conv_state: torch.Tensor,
         slots: torch.Tensor,
         num_accepted_tokens: torch.Tensor,
-        num_inputs: int,
-    ) -> None:
-        """Start each window with the last `num_inputs` inputs that were accepted.
-        `conv_state` is [slots, inputs, dim]."""
-        slots = slots[:MAX_COPY_BATCH]
-        dim = conv_state.shape[2]
-        _load_history_kernel[(slots.shape[0], triton.cdiv(num_inputs * dim, 1024))](
+        max_window: int,
+    ) -> torch.Tensor:
+        """Start each window with the last inputs that were accepted, and return the
+        windows. `conv_state` is [slots, inputs, dim]."""
+        windows = self.conv_windows(max_window)
+        assert slots.shape[0] < windows.shape[0]
+        size = self.num_inputs * conv_state.shape[2]
+        _load_history_kernel[(slots.shape[0], triton.cdiv(size, 1024))](
             conv_state,
             conv_state.stride(0),
             conv_state.stride(1),
             slots,
             slots.stride(0),
             num_accepted_tokens,
-            self.conv,
-            self.conv.stride(0),
-            SIZE=num_inputs * dim,
+            windows,
+            windows.stride(0),
+            SIZE=size,
             BLOCK=1024,
         )
+        return windows
 
 
 @triton.jit
@@ -101,51 +140,46 @@ def _load_history_kernel(
 
 
 class OverflowCommitter:
-    """Moves the accepted states of all layers to the requests' own slots."""
+    """Brings the slots of the requests to their accepted states, in all layers."""
 
-    def __init__(
-        self,
-        ctx: MambaSpecDecodeGPUContext,
-        layers: list,
-        num_slots: int,
-        num_overflow_rows: int,
-    ):
+    def __init__(self, ctx: MambaSpecDecodeGPUContext, layers: list, num_slots: int):
         """`layers` are the Mamba layers in the order of the states of `ctx`."""
         states = [getattr(layer, "overflow_states", None) for layer in layers]
         if None in states:
             raise ValueError("copy_min_match does not support this model's layers.")
-        buffers = [buffer for s in states for buffer in (s.conv, s.recurrent)]
-        assert len(buffers) == ctx.num_states
-        device = ctx.state_base_addrs.device
+        # A convolution and a recurrent state for each layer.
+        assert 2 * len(states) == ctx.num_states
         self.ctx = ctx
         self.num_slots = num_slots
-        self.num_overflow_rows = num_overflow_rows
-        self.addrs = torch.tensor(
-            [buffer.data_ptr() for buffer in buffers], dtype=torch.int64, device=device
-        )
-        self.strides = torch.tensor(
-            [buffer.stride(0) * buffer.element_size() for buffer in buffers],
-            dtype=torch.int64,
-            device=device,
+        self.states = states[0]
+        self.conv, self.qkv, self.gates = (
+            torch.tensor(
+                [getattr(s, name).data_ptr() for s in states],
+                dtype=torch.int64,
+                device=ctx.state_base_addrs.device,
+            )
+            for name in ("conv", "qkv", "gates")
         )
 
     def commit(
         self,
-        conv_rows: torch.Tensor,
-        overflow_rows: torch.Tensor,
+        windows: torch.Tensor,
+        first_tokens: torch.Tensor,
         num_sampled: torch.Tensor,
+        max_window: int,
     ) -> torch.Tensor:
         """Returns the accepted counts that select the states in the slots.
 
-        For each batch row, `conv_rows` is its row in `OverflowStates.conv` (0 for a
-        row that verified nothing) and `overflow_rows` its part from
-        `assign_overflow_rows`."""
-        ctx = self.ctx
+        For each batch row, `windows` is its row in `OverflowStates.conv_windows` (0
+        for a row that verified nothing) and `first_tokens` the row of its first
+        token in `OverflowStates.qkv`."""
+        ctx, states = self.ctx, self.states
         slots = ctx.aligned_state_indices
         assert slots is not None
-        _commit_kernel[(conv_rows.shape[0], ctx.num_states, _TILES)](
-            conv_rows,
-            overflow_rows,
+        num_reqs, num_layers = windows.shape[0], len(self.conv)
+        conv = states.conv_windows(max_window)
+        _commit_conv_kernel[(num_reqs, num_layers, _TILES)](
+            windows,
             num_sampled,
             slots,
             slots.stride(0),
@@ -156,19 +190,42 @@ class OverflowCommitter:
             ctx.state_inner_sizes,
             ctx.state_conv_widths,
             ctx.state_group_indices,
-            self.addrs,
-            self.strides,
+            self.conv,
+            conv.stride(0) * conv.element_size(),
             NUM_SLOTS=self.num_slots,
-            NUM_OVERFLOW_ROWS=self.num_overflow_rows,
             TILES=_TILES,
+        )
+        num_heads, v_dim, k_dim = states.recurrent_shape
+        block = 32
+        _commit_recurrent_kernel[
+            (triton.cdiv(v_dim, block), num_heads * num_layers, num_reqs)
+        ](
+            windows,
+            first_tokens,
+            num_sampled,
+            slots,
+            slots.stride(0),
+            slots.stride(1),
+            ctx.state_base_addrs,
+            ctx.state_block_strides,
+            ctx.state_group_indices,
+            self.qkv,
+            states.qkv.stride(0),
+            self.gates,
+            H=num_heads,
+            K=k_dim,
+            V=v_dim,
+            NH=states.gates.shape[2] - 1,
+            BV=block,
+            NUM_SLOTS=self.num_slots,
+            num_warps=1,
         )
         return num_sampled.clamp(max=self.num_slots)
 
 
 @triton.jit
-def _commit_kernel(
-    conv_rows_ptr,
-    overflow_rows_ptr,
+def _commit_conv_kernel(
+    windows_ptr,
     num_sampled_ptr,
     slots_ptr,  # [groups, batch rows, NUM_SLOTS]
     slots_stride_group: tl.int64,
@@ -179,46 +236,98 @@ def _commit_kernel(
     state_inner_sizes_ptr,
     state_conv_widths_ptr,
     state_group_indices_ptr,
-    buffer_addrs_ptr,
-    buffer_strides_ptr,
+    conv_addrs_ptr,
+    window_bytes: tl.int64,
     NUM_SLOTS: tl.constexpr,
-    NUM_OVERFLOW_ROWS: tl.constexpr,
     TILES: tl.constexpr,
 ):
-    row, state, tile = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-    conv_row = tl.load(conv_rows_ptr + row).to(tl.int64)
-    if conv_row == 0:
+    row, layer, tile = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    window = tl.load(windows_ptr + row).to(tl.int64)
+    if window == 0:
         return
-    # Accepted tokens past the slots: the window moves by them.
+    # Accepted tokens past the slots: the inputs move by them.
     shift = tl.maximum(tl.load(num_sampled_ptr + row) - NUM_SLOTS, 0).to(tl.int64)
-    conv_width = tl.load(state_conv_widths_ptr + state)
-    size = tl.load(state_inner_sizes_ptr + state) * tl.load(
+    state = 2 * layer
+    input_bytes = tl.load(state_inner_sizes_ptr + state) * tl.load(
         state_elem_sizes_ptr + state
     )
-    if conv_width > 0:
-        column = 0
-        source_row = conv_row
-        source_offset = shift * size
-        size *= conv_width
-    else:
-        if shift == 0:
-            return
-        column = NUM_SLOTS - 1
-        part = tl.load(overflow_rows_ptr + row).to(tl.int64)
-        source_row = part * NUM_OVERFLOW_ROWS + shift - 1
-        source_offset = shift * 0
     group = tl.load(state_group_indices_ptr + state)
     slot = tl.load(
-        slots_ptr + group * slots_stride_group + row * slots_stride_row + column
+        slots_ptr + group * slots_stride_group + row * slots_stride_row
     ).to(tl.int64)
     _memcpy_u64_tiled(
-        tl.load(buffer_addrs_ptr + state)
-        + source_row * tl.load(buffer_strides_ptr + state)
-        + source_offset,
+        tl.load(conv_addrs_ptr + layer) + window * window_bytes + shift * input_bytes,
         tl.load(state_base_addrs_ptr + state)
         + slot * tl.load(state_block_strides_ptr + state),
-        size,
+        input_bytes * tl.load(state_conv_widths_ptr + state),
         tile,
         COPY_BLOCK_SIZE=1024,
         NUM_TILES=TILES,
     )
+
+
+@triton.jit
+def _commit_recurrent_kernel(
+    windows_ptr,
+    first_tokens_ptr,
+    num_sampled_ptr,
+    slots_ptr,  # [groups, batch rows, NUM_SLOTS]
+    slots_stride_group: tl.int64,
+    slots_stride_row: tl.int64,
+    state_base_addrs_ptr,
+    state_block_strides_ptr,
+    state_group_indices_ptr,
+    qkv_addrs_ptr,
+    qkv_stride: tl.int64,
+    gates_addrs_ptr,
+    H: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    NH: tl.constexpr,
+    BV: tl.constexpr,
+    NUM_SLOTS: tl.constexpr,
+):
+    row = tl.program_id(2)
+    num_sampled = tl.load(num_sampled_ptr + row)
+    if num_sampled <= NUM_SLOTS or tl.load(windows_ptr + row) == 0:
+        return
+    layer, head = tl.program_id(1) // H, tl.program_id(1) % H
+    state = 2 * layer + 1
+    group = tl.load(state_group_indices_ptr + state)
+    slot = tl.load(
+        slots_ptr
+        + group * slots_stride_group
+        + row * slots_stride_row
+        + (NUM_SLOTS - 1)
+    ).to(tl.int64)
+    address = tl.load(state_base_addrs_ptr + state) + slot * tl.load(
+        state_block_strides_ptr + state
+    )
+    o_v = tl.program_id(0) * BV + tl.arange(0, BV)
+    h_ptr = (
+        address.to(tl.pointer_type(tl.float32))
+        + head * V * K
+        + o_v[:, None] * K
+        + tl.arange(0, K)[None, :]
+    )
+    b_h = tl.load(h_ptr)
+    first = tl.load(first_tokens_ptr + row).to(tl.int64)
+    qkv = tl.load(qkv_addrs_ptr + layer).to(tl.pointer_type(tl.bfloat16))
+    gates = tl.load(gates_addrs_ptr + layer).to(tl.pointer_type(tl.float32))
+    for token in range(NUM_SLOTS, num_sampled):
+        gate = gates + ((first + token) * H + head) * (1 + NH)
+        b_h *= tl.exp(tl.load(gate))
+        for j in tl.static_range(NH):
+            b_h = apply_update(
+                b_h,
+                qkv + (first + token) * qkv_stride,
+                head,
+                j,
+                tl.load(gate + 1 + j),
+                o_v,
+                H,
+                K,
+                V,
+                NH,
+            )
+    tl.store(h_ptr, b_h)

@@ -603,7 +603,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 logprobs_mode=self.model_config.logprobs_mode,
             )
             self.structured_outputs_worker = StructuredOutputsWorker(
-                vocab_size=self.vocab_size, mask_stride=self.decode_query_len
+                vocab_size=self.vocab_size
             )
 
         if self.is_pooling_model and self.is_last_pp_rank:
@@ -2549,6 +2549,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     draft_tokens,
                     self.req_states.all_token_ids.gpu,
                     self.req_states.total_len.gpu,
+                    self.req_states.prompt_len.gpu,
                     input_batch.idx_mapping,
                     num_sampled,
                     int(input_batch.seq_lens_cpu_upper_bound.max()) + 1,

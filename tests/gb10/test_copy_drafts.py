@@ -30,28 +30,31 @@ from vllm.model_executor.layers.mamba.overflow_states import (
     OverflowStates,
 )
 from vllm.models.mistral.mistral_large5.nvidia.gdp import MistralGDPAttention
+from vllm.models.mistral.mistral_large5.nvidia.gdp_dec_fused import gdp_decode_fused
 from vllm.sampling_params import StructuredOutputsParams
 from vllm.v1.request import Request
 from vllm.v1.spec_decode.copy_drafts import (
     MAX_COPY_BATCH,
     MAX_COPY_REQS,
+    MAX_SHARED_COPIES,
+    MIN_PROMPT_MATCH,
     CopyPlanner,
-    assign_overflow_rows,
+    _Copying,
 )
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.structured_output.backend_types import StructuredOutputGrammar
-from vllm.v1.worker.gpu.model_states import mamba_hybrid
 from vllm.v1.worker.gpu.spec_decode.copy_drafts import CopyDrafter
 
-NUM_COPIES = 7
+NUM_COPIES = 31
 MIN_MATCH = 12
 MTP_DEPTH = 2
 NUM_SLOTS = 1 + MTP_DEPTH
-NUM_OVERFLOW_ROWS = NUM_COPIES - MTP_DEPTH
 # Small states: inputs that the convolution of the next token needs, and two heads.
 NUM_INPUTS = 3
-CONV_SHAPE = (NUM_INPUTS + MTP_DEPTH, 96)
-RECURRENT_SHAPE = (2, 16, 32)
+NUM_HOUSEHOLDER = 3
+RECURRENT_SHAPE = (NUM_HEADS, V_DIM, K_DIM) = (2, 64, 32)
+CONV_DIM = NUM_HEADS * (K_DIM + NUM_HOUSEHOLDER * (K_DIM + V_DIM))
+CONV_SHAPE = (NUM_INPUTS + MTP_DEPTH, CONV_DIM)
 MTP = {
     "mtp": {
         "n_layers": 1,
@@ -80,16 +83,16 @@ MTP = {
 def edited_copy(text: list[int], num_edits: int) -> list[int]:
     """`text` with wrong tokens after ever longer runs of right ones."""
     out: list[int] = []
-    for run in range(MIN_MATCH, MIN_MATCH + num_edits):
+    for run in range(MIN_MATCH + 28, MIN_MATCH + 28 + num_edits):
         out += text[len(out) :][:run]
         out.append((text[len(out)] + 1) % VOCAB_SIZE)
     return out
 
 
-PROMPTS = random_prompts([450, 40, 1100, 2500, 300], VOCAB_SIZE)
+PROMPTS = random_prompts([2000, 40, 1100, 2500, 300], VOCAB_SIZE)
 # The last two repeat nothing.
 OUTPUTS = [
-    edited_copy(PROMPTS[0], 15),
+    edited_copy(PROMPTS[0], 34),
     PROMPTS[1] * 3,
     edited_copy(PROMPTS[2], 15),
     *random_prompts([300, 250], VOCAB_SIZE),
@@ -111,22 +114,8 @@ def target_scores(target) -> list:
 
 
 @pytest.fixture(scope="module")
-def warmup_windows() -> list[tuple[int, int]]:
-    """Token count and pool part of every window that the engine ran at start-up
-    among windows longer than its state slots."""
-    return []
-
-
-@pytest.fixture(scope="module")
-def engine(target_scores, target, warmup_windows):
-    def assign(window_lens: list[int], num_slots: int) -> list[int]:
-        parts = assign_overflow_rows(window_lens, num_slots)
-        warmup_windows.extend(zip(window_lens, parts))
-        return parts
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(mamba_hybrid, "assign_overflow_rows", assign)
-        llm = launch_with_copies(target)
+def engine(target_scores, target):
+    llm = launch_with_copies(target)
     yield llm
     shutdown(llm)
 
@@ -187,8 +176,8 @@ def accepted_lengths(llm: LLM) -> list[int]:
 
 @pytest.mark.parametrize("concurrent", [False, True])
 def test_scores_match_target(recurrent_engine, target_scores, concurrent):
-    """Every accepted length leaves the target's own state. Of the concurrent
-    requests, only some have anything to copy."""
+    """Copies of all widths, most of their accepted lengths among them, leave the
+    target's own state. Of the concurrent requests, only some have anything to copy."""
     engine = recurrent_engine
     engine.reset_prefix_cache()
     before = accepted_lengths(engine)
@@ -198,8 +187,9 @@ def test_scores_match_target(recurrent_engine, target_scores, concurrent):
         scores = [replay(engine, [p], [o])[0] for p, o in zip(PROMPTS, OUTPUTS)]
     assert_same_scores(target_scores, scores)
 
-    lengths = [b - a for a, b in zip(before, accepted_lengths(engine))] + [0]
-    assert all(a > b for a, b in zip(lengths, lengths[1:])), lengths
+    lengths = [b - a for a, b in zip(before, accepted_lengths(engine))]
+    lengths = lengths[: MAX_SHARED_COPIES if concurrent else NUM_COPIES]
+    assert lengths[-1] > 0 and len(set(lengths)) > 0.75 * len(lengths), str(lengths)
 
 
 class OnlyText(StructuredOutputGrammar):
@@ -259,7 +249,8 @@ def test_copies_follow_a_grammar(engine, monkeypatch):
     before = accepted_lengths(engine)
     results = generate(engine, PROMPTS, params)
     assert [list(r.outputs[0].token_ids) for r in results] == OUTPUTS
-    assert accepted_lengths(engine)[NUM_COPIES - 1] > before[NUM_COPIES - 1]
+    last = MAX_SHARED_COPIES - 1
+    assert accepted_lengths(engine)[last] > before[last]
 
 
 def test_requests_hold_only_the_states_of_the_drafter(engine):
@@ -270,12 +261,6 @@ def test_requests_hold_only_the_states_of_the_drafter(engine):
     assert {layer.get_state_shape() for layer in layers} == {sized_for}
     (conv_len, _), _ = sized_for
     assert conv_len == layers[0].conv_kernel_size - 1 + MTP_DEPTH
-
-
-def test_warmup_accepts_any_number_of_drafts(engine, warmup_windows):
-    """Every window past the state slots has a part of the pool to commit from."""
-    parts = [part for num_tokens, part in warmup_windows if num_tokens > NUM_SLOTS]
-    assert parts and min(parts) >= 0
 
 
 def test_state_at_a_prefix_cache_boundary(recurrent_engine):
@@ -307,24 +292,24 @@ def test_sampled_output_follows_target_distribution(engine, monkeypatch):
     (prompt,) = random_prompts([40], VOCAB_SIZE)
     likely = torch.tensor(greedy(engine, [prompt])[0][0], device="cuda")
 
-    def copy_likely_tokens(self, drafts, token_ids, total_len, idx_mapping, *_):
+    def copy_likely_tokens(self, drafts, _, total_len, __, idx_mapping, *___):
         for row, slot in enumerate(idx_mapping.tolist()):
             position = int(total_len[slot]) - len(prompt)
             drafts[row] = likely[position : position + NUM_COPIES]
 
     monkeypatch.setattr(CopyDrafter, "overwrite_drafts", copy_likely_tokens)
-    monkeypatch.setattr(CopyPlanner, "_repeats_itself", lambda self, request: True)
+    monkeypatch.setattr(_Copying, "last_is_repeated", lambda self, request: True)
     assert_samples_follow_target(engine, prompt, temperature=1.0, min_p=0.005)
 
 
-def longest_match(tokens: list[int]) -> int:
+def longest_match(tokens: list[int], num_prompt_tokens: int) -> int:
     """End of the longest, then latest, earlier occurrence of the last tokens."""
     best = (0, 0)
     for end in range(1, len(tokens)):
         length = 0
         while length < min(32, end) and tokens[end - 1 - length] == tokens[-1 - length]:
             length += 1
-        if length >= MIN_MATCH:
+        if length >= (MIN_PROMPT_MATCH if end <= num_prompt_tokens else MIN_MATCH):
             best = max(best, (length, end))
     return best[1]
 
@@ -339,6 +324,8 @@ def repetitive_texts() -> list[list[int]]:
         two_tokens,
         random_text + random_text[100 : 100 + MIN_MATCH],
         random_text + random_text[100 : 99 + MIN_MATCH],
+        random_text + random_text[100 : 100 + MIN_PROMPT_MATCH],
+        random_text + random_text[100 : 99 + MIN_PROMPT_MATCH],
         random_text[:40] + [1] + random_text + random_text[5:40],
     ]
 
@@ -349,18 +336,21 @@ def test_copies_follow_the_longest_match():
     token_ids = torch.zeros(size, 2048, dtype=torch.int32, device="cuda")
     for row, text in enumerate(texts):
         token_ids[row, : len(text)] = torch.tensor(text)
+    prompt_len = [len(text) // (1 + row % 2) for row, text in enumerate(texts)]
     order = torch.randperm(size, generator=torch.Generator().manual_seed(0))
     drafts = torch.full((size, NUM_COPIES), -1, device="cuda")
     CopyDrafter(size, NUM_COPIES, MIN_MATCH, drafts.device).overwrite_drafts(
         drafts,
         token_ids,
         torch.tensor([len(text) for text in texts], device="cuda", dtype=torch.int32),
+        torch.tensor(prompt_len, device="cuda", dtype=torch.int32),
         order.cuda(),
         torch.ones(size, dtype=torch.int32, device="cuda"),
         max(map(len, texts)),
     )
-    for row, text in enumerate(texts[i] for i in order):
-        copies, end = list(text), longest_match(text)
+    for row, i in enumerate(order.tolist()):
+        text = texts[i]
+        copies, end = list(text), longest_match(text, prompt_len[i])
         while len(copies) < len(text) + NUM_COPIES:
             copies.append(copies[end + len(copies) - len(text)] if end else -1)
         assert drafts[row].tolist() == copies[len(text) :]
@@ -373,91 +363,132 @@ def random_states(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
 
 def make_overflow_states() -> OverflowStates:
     states = OverflowStates(
-        NUM_OVERFLOW_ROWS,
+        NUM_COPIES,
+        NUM_SLOTS,
         CONV_SHAPE,
         RECURRENT_SHAPE,
+        NUM_HOUSEHOLDER,
         (torch.bfloat16, torch.float32),
         torch.device("cuda"),
     )
     states.conv.copy_(random_states(states.conv.shape, torch.bfloat16))
-    states.recurrent.copy_(random_states(states.recurrent.shape, torch.float32))
+    states.qkv.copy_(random_states(states.qkv.shape, torch.bfloat16))
     return states
 
 
-@pytest.mark.parametrize("accepted", [(4, 5, 6, 7), (8, 1, 8, 3)])
-def test_commit_moves_only_the_accepted_states(accepted):
-    """Two layers of different cache groups. The rows are four wide windows, one that
-    verifies nothing and one that fits in its slots."""
+def on_gpu(values, dtype: torch.dtype = torch.int32) -> torch.Tensor:
+    return torch.tensor(values, dtype=dtype, device="cuda")
+
+
+def decode(states, cache, slots, window_lens, gates) -> None:
+    """Run windows that start from the states in their first slots."""
+    num_tokens = sum(window_lens)
+    generator = torch.Generator("cuda").manual_seed(1)
+    logits = torch.randn(
+        num_tokens, NUM_HEADS, 1 + NUM_HOUSEHOLDER, device="cuda", generator=generator
+    )
+    gdp_decode_fused(
+        states.qkv[:num_tokens],
+        logits[..., 0].contiguous(),
+        logits[..., 1:].contiguous(),
+        torch.zeros(NUM_HEADS, device="cuda"),
+        torch.zeros(NUM_HEADS, device="cuda"),
+        None,
+        cache,
+        slots,
+        on_gpu([0, *window_lens]).cumsum(0, dtype=torch.int32),
+        on_gpu([1] * len(window_lens)),
+        torch.empty(num_tokens, NUM_HEADS, V_DIM, dtype=torch.bfloat16, device="cuda"),
+        NUM_HEADS,
+        K_DIM,
+        V_DIM,
+        NUM_HOUSEHOLDER,
+        gates,
+    )
+
+
+@pytest.mark.parametrize(
+    "window_lens,accepted",
+    [
+        ((16, 16, 0, 9, 4, 2), (4, 16, 0, 7, 3, 2)),
+        ((16, 1, 16, 0, 16, 16), (1, 1, 5, 0, 15, 8)),
+        ((32,), (17,)),
+        ((32,), (32,)),
+    ],
+)
+def test_commit_leaves_the_state_of_the_last_accepted_token(window_lens, accepted):
+    """The state that the token stores when it has a slot, but for the rounding of
+    float32. Two layers of different cache groups; a window of 0 tokens is a row that
+    verifies nothing."""
     layers = [SimpleNamespace(overflow_states=make_overflow_states()) for _ in "ab"]
-    num_sampled = [accepted[0], 0, *accepted[1:], 2]
-    conv_rows, parts = [1, 0, 2, 3, 4, 5], [0, -1, 1, 2, 3, -1]
+    num_rows, max_window = len(window_lens), max(window_lens)
+    rows = [row for row, n in enumerate(window_lens) if n > 0]
+    windows = [rows.index(row) + 1 if row in rows else 0 for row in range(num_rows)]
     conv_size = math.prod(CONV_SHAPE) * 2
     recurrent_size = math.prod(RECURRENT_SHAPE) * 4
     # [slots, layers, bytes], as a block of the cache holds the states of all layers.
-    num_cache_slots = 2 * len(parts) * NUM_SLOTS + 1
-    cache = torch.randint(
-        256,
-        (num_cache_slots, len(layers), conv_size + recurrent_size),
-        dtype=torch.uint8,
-        device="cuda",
+    num_cache_slots = 2 * num_rows * NUM_SLOTS + 2
+    cache = random_states(
+        (num_cache_slots, len(layers), (conv_size + recurrent_size) // 4), torch.float32
     )
-    slots = torch.randperm(num_cache_slots - 1).int().cuda() + 1
-    slots = slots.view(2, len(parts), NUM_SLOTS)
+    slots = (torch.randperm(num_cache_slots - 1).int().cuda() + 1)[:-1]
+    slots = slots.view(2, num_rows, NUM_SLOTS)
 
-    expected = cache.clone()
+    expected = []
     for layer, states in enumerate(layer.overflow_states for layer in layers):
-        conv = states.conv.view(torch.uint8).flatten(2)
-        recurrent = states.recurrent.view(torch.uint8).flatten(1)
-        for row, conv_row in enumerate(conv_rows):
-            if conv_row == 0:
-                continue
-            shift = max(num_sampled[row] - NUM_SLOTS, 0)
-            inputs = conv[conv_row, shift : shift + CONV_SHAPE[0]].flatten()
-            expected[slots[layer, row, 0], layer, :conv_size] = inputs
-            if shift > 0:
-                state = recurrent[parts[row] * NUM_OVERFLOW_ROWS + shift - 1]
-                expected[slots[layer, row, -1], layer, conv_size:] = state
+        recurrent = cache[:, layer, conv_size // 4 :].unflatten(1, RECURRENT_SHAPE)
+        every = torch.zeros(1 + len(rows) * max_window, *RECURRENT_SHAPE, device="cuda")
+        every_slots = 1 + torch.arange(len(every) - 1, device="cuda", dtype=torch.int32)
+        every_slots = every_slots.view(-1, max_window)
+        every[every_slots[:, 0]] = recurrent[slots[layer, rows, 0]]
+        lens = [window_lens[row] for row in rows]
+        decode(states, every, every_slots, lens, None)
+        decode(states, recurrent, slots[layer, rows], lens, states.gates)
+        for window, row in enumerate(rows):
+            shift = max(accepted[row] - NUM_SLOTS, 0)
+            inputs = states.conv_windows(max_window)[1 + window, shift:]
+            state = every[every_slots[window, accepted[row] - 1]]
+            expected.append((layer, row, inputs[: CONV_SHAPE[0]].clone(), state))
 
-    def per_state(values: list[int], dtype: torch.dtype) -> torch.Tensor:
-        return torch.tensor(values, dtype=dtype, device="cuda")
-
-    first, stride = cache.data_ptr(), cache.stride(1)
+    first, stride = cache.data_ptr(), cache.stride(1) * 4
     addrs = [first + i * stride + offset for i in (0, 1) for offset in (0, conv_size)]
     ctx = SimpleNamespace(
         num_states=4,
         aligned_state_indices=slots,
-        state_base_addrs=per_state(addrs, torch.int64),
-        state_block_strides=per_state([cache.stride(0)] * 4, torch.int64),
-        state_elem_sizes=per_state([2, 4] * 2, torch.int32),
-        state_inner_sizes=per_state(
-            [CONV_SHAPE[1], math.prod(RECURRENT_SHAPE)] * 2, torch.int64
-        ),
-        state_conv_widths=per_state([CONV_SHAPE[0], 0] * 2, torch.int32),
-        state_group_indices=per_state([0, 0, 1, 1], torch.int32),
+        state_base_addrs=on_gpu(addrs, torch.int64),
+        state_block_strides=on_gpu([cache.stride(0) * 4] * 4, torch.int64),
+        state_elem_sizes=on_gpu([2, 4] * 2),
+        state_inner_sizes=on_gpu([CONV_DIM, math.prod(RECURRENT_SHAPE)] * 2, torch.int64),
+        state_conv_widths=on_gpu([CONV_SHAPE[0], 0] * 2),
+        state_group_indices=on_gpu([0, 0, 1, 1]),
     )
-    in_slots = OverflowCommitter(ctx, layers, NUM_SLOTS, NUM_OVERFLOW_ROWS).commit(
-        *(per_state(v, torch.int32) for v in (conv_rows, parts, num_sampled))
+    first_tokens = [sum(window_lens[:row]) for row in range(num_rows)]
+    in_slots = OverflowCommitter(ctx, layers, NUM_SLOTS).commit(
+        on_gpu(windows), on_gpu(first_tokens), on_gpu(accepted), max_window
     )
-    assert in_slots.tolist() == [min(n, NUM_SLOTS) for n in num_sampled]
-    assert torch.equal(cache, expected)
+    assert in_slots.tolist() == [min(n, NUM_SLOTS) for n in accepted]
+    for layer, row, inputs, state in expected:
+        conv = cache[slots[layer, row, 0], layer, : conv_size // 4]
+        assert torch.equal(conv.view(torch.bfloat16), inputs.flatten())
+        slot = slots[layer, row, in_slots[row] - 1]
+        committed = cache[slot, layer, conv_size // 4 :]
+        torch.testing.assert_close(committed, state.flatten(), rtol=0, atol=1e-6)
 
 
-def test_windows_start_with_the_accepted_inputs():
+@pytest.mark.parametrize("max_window", [16, 32])
+def test_windows_start_with_the_accepted_inputs(max_window):
     states = make_overflow_states()
     conv_state = random_states((20, *CONV_SHAPE), torch.bfloat16)
-    slots, accepted = [7, 19, 0, 4], [1, 3, 1, 2]
-    expected = states.conv.clone()
+    slots, accepted = ([7, 19, 0, 4], [1, 3, 1, 2]) if max_window == 16 else ([7], [2])
+    expected = states.conv_windows(max_window).clone()
     for row, (slot, num_accepted) in enumerate(zip(slots, accepted)):
         if slot > 0:  # 0 pads the batch
             inputs = conv_state[slot, num_accepted - 1 :][:NUM_INPUTS]
             expected[1 + row, :NUM_INPUTS] = inputs
-    states.load_history(
-        conv_state,
-        torch.tensor(slots, dtype=torch.int32, device="cuda"),
-        torch.tensor(accepted, dtype=torch.int32, device="cuda"),
-        NUM_INPUTS,
+    windows = states.load_history(
+        conv_state, on_gpu(slots), on_gpu(accepted), max_window
     )
-    assert torch.equal(states.conv, expected)
+    assert torch.equal(windows, expected)
 
 
 def make_planner() -> CopyPlanner:
@@ -470,7 +501,9 @@ def test_scheduler_finds_the_same_matches(num_prompt_tokens):
         planner = make_planner()
         request = Request("0", text[:num_prompt_tokens], SamplingParams(), None)
         for i in range(num_prompt_tokens, min(len(text), 200)):
-            assert planner._repeats_itself(request) == (longest_match(text[:i]) > 0)
+            copying = planner.copying.setdefault(request, _Copying(request, MIN_MATCH))
+            match = longest_match(text[:i], num_prompt_tokens)
+            assert copying.last_is_repeated(request) == (match > 0)
             request.append_output_token_ids(text[i])
 
 
@@ -483,7 +516,7 @@ def test_steps_stay_within_the_overflow_states():
         request.spec_token_ids = [-1]
 
     def num_wide() -> int:
-        return sum(len(r.spec_token_ids) == NUM_COPIES for r in running)
+        return sum(len(r.spec_token_ids) > MTP_DEPTH for r in running)
 
     planner.widen(running, len(running))
     assert num_wide() == MAX_COPY_REQS
@@ -492,3 +525,24 @@ def test_steps_stay_within_the_overflow_states():
     assert num_wide() == MAX_COPY_REQS
     planner.widen(running, MAX_COPY_BATCH + 1)
     assert num_wide() == 0
+
+
+@pytest.mark.parametrize("num_requests", [1, 2])
+def test_copies_grow_while_they_are_right(num_requests):
+    planner = make_planner()
+    request = Request("0", [7, 8, 9] * 20, SamplingParams(), None)
+
+    def step(num_accepted: int | None) -> int:
+        """Copies in a step of which all or `num_accepted` are right."""
+        request.spec_token_ids = [-1]
+        planner.widen([request], num_requests)
+        width = len(request.spec_token_ids)
+        planner.start_step(request, width)
+        planner.finish_step(request, width if num_accepted is None else num_accepted)
+        return width
+
+    grown = [3, 7, 15, 31, 31] if num_requests == 1 else [3, 7, 15, 15, 15]
+    assert [step(None) for _ in grown] == grown
+    assert [step(2), step(0), step(1)] == [grown[-1], 3, 1]
+    # A copy wrong from its first token pauses copying, ever longer.
+    assert [step(0) for _ in range(9)] == [3, 1, 1, 3, 1, 1, 1, 1, 3]

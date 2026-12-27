@@ -6,6 +6,7 @@ from vllm.platforms import current_platform
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.request import Request
 from vllm.v1.spec_decode.copy_drafts import CopyPlanner
 
 
@@ -31,6 +32,13 @@ class AsyncScheduler(Scheduler):
         if self.copy_planner is not None:
             self.copy_planner.widen(self.running, sum(self.get_request_counts()))
         return super().schedule(throttle_prefills)
+
+    def _update_request_with_output(
+        self, request: Request, new_token_ids: list[int], is_stale: bool = False
+    ) -> tuple[list[int], bool]:
+        if self.copy_planner is not None and new_token_ids:
+            self.copy_planner.finish_step(request, len(new_token_ids) - 1)
+        return super()._update_request_with_output(request, new_token_ids, is_stale)
 
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
         super()._update_after_schedule(scheduler_output)
@@ -63,6 +71,8 @@ class AsyncScheduler(Scheduler):
                 self.num_sampled_tokens_per_step + cur_num_spec_tokens
             )
             request.num_output_placeholder_steps += 1
+            if self.copy_planner is not None:
+                self.copy_planner.start_step(request, cur_num_spec_tokens)
             # Add placeholders for the new draft/spec tokens.
             # We will update the actual spec token ids in the worker process.
             request.spec_token_ids = spec_token_placeholders

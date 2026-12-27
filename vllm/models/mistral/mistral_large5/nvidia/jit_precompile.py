@@ -124,7 +124,7 @@ def _odd_rows() -> list[str]:
 
     if getattr(_ghq, "GATED_HQ", False):
         x = torch.zeros(257, 1536, dtype=torch.bfloat16, device=dev)
-        _ghq._gated_hq(x, torch.zeros_like(x), torch.ones(64, dtype=torch.bfloat16, device=dev), 1e-6, 64, 256)
+        _ghq._gated_hq(x, torch.zeros_like(x), torch.ones(1536, dtype=torch.bfloat16, device=dev), 1e-6, 64, 256)
         done.append("gated_rms_hq")
     return done
 

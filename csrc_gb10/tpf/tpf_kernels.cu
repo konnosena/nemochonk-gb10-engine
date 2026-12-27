@@ -63,7 +63,7 @@ int launch(const Operands& p, int rows, int N, const Epi& epi, void* stream) {
   constexpr int STEP = BM - Epi::HALO;
   const int row_bytes = p.KB + p.KB / (FP4 ? 8 : 32);
   const TileOrder order{(rows + STEP - 1) / STEP, (N + BN - 1) / BN,
-                        chunk_tiles(STEP, row_bytes, static_cast<long long>(p.KB / SB) * LD * N)};
+                        chunk_tiles(STEP, row_bytes, static_cast<long long>(row_bytes) * N)};
   const int tiles = order.NM * order.NN;
   if (tiles <= 0) return 0;
   k<<<min(tiles, sms), NT, smem, static_cast<cudaStream_t>(stream)>>>(p, order, rows, epi);

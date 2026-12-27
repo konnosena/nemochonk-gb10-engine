@@ -101,19 +101,23 @@ def _stream(x: torch.Tensor) -> int:
 
 
 class TileTwin:
-    """A prefill twin (trunk_mx8.py) for the tpf GEMMs, stored as [N / 128][k bytes / 64][128 rows][64 k bytes, scales, 0].
+    """A prefill twin (trunk_mx8.py) for the tpf GEMMs, stored as [N / 128][k bytes / 64]{[128 rows][64 k bytes],
+    [128 rows][their 8 (NVFP4) or 2 bytes of scales]}, the 16-byte chunks c of row r at c ^ (r / 2 % 4) (tpf_gemm.cuh).
 
     Made from MXFP8 rows (e4m3 [N, K], E8M0 [N, K / 32]) or, with a global scale, NVFP4 rows (e2m1 [N, K / 2],
     e4m3 [N, K / 16])."""
 
     def __init__(self, weight: torch.Tensor, scale: torch.Tensor, global_scale: torch.Tensor | None = None) -> None:
         self.output_size, self.k_bytes = weight.shape
+        self.fp4 = global_scale is not None
         parts = []
         for t in (weight, scale):
             t = F.pad(t.view(torch.uint8), (0, 0, 0, -self.output_size % 128))
             parts.append(t.view(t.shape[0] // 128, 128, self.k_bytes // 64, -1).transpose(1, 2))
-        self.tiles = F.pad(torch.cat(parts, -1), (0, 16 - parts[1].shape[-1]))
-        self.fp4 = global_scale is not None
+        rows = torch.arange(128, device=weight.device)[:, None]
+        chunks = torch.arange(4, device=weight.device) ^ (rows // 2 % 4)
+        parts[0] = parts[0].unflatten(-1, (4, 16))[:, :, rows, chunks]
+        self.tiles = torch.cat([t.flatten(2) for t in parts], -1).flatten(1)
         self.inv_global_scale = 1.0 / float(global_scale) if self.fp4 else 1.0
 
     @classmethod

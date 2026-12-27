@@ -762,6 +762,7 @@ class MistralLarge5Model(nn.Module):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
+        trunk_fused.set_min_tokens(vllm_config.compilation_config)
         config = vllm_config.model_config.hf_text_config
         self.config = config
         self.layer_specs = get_ml5_layer_specs(config)

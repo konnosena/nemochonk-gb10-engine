@@ -19,10 +19,10 @@ min_rows (the trunk twins' INT4 range) get the bf16 rows instead: the norm op an
 choice from the same row count at run time, so no Python branch is traced on the symbolic batch size.
 Enabled by VLLM_ML5_WIDE_HQ=1.
 
-VLLM_ML5_WIDE_S8=1 (default off; needs VLLM_ML5_WIDE_DEFER=1): from S8_MIN_ROWS rows on, the residual streams lie between
-two blocks as INT8 with one BF16 scale per 32 values, in the first 17/32 of the same BF16 buffer. Reads of the block that
-writes use the unrounded streams. These calls run a CUDA kernel (csrc_gb10/tpf/tpf_wide.cuh) with the arithmetic of the
-Triton one; only the FP32 order of the RMS sums differs.
+VLLM_ML5_WIDE_S8=1 (default off; needs VLLM_ML5_WIDE_DEFER=1): from trunk_fused.MIN_TOKENS rows on, the residual
+streams lie between two blocks as INT8 with one BF16 scale per 32 values, in the first 17/32 of the same BF16 buffer. Reads
+of the block that writes use the unrounded streams. These calls run a CUDA kernel (csrc_gb10/tpf/tpf_wide.cuh) with the
+arithmetic of the Triton one; only the FP32 order of the RMS sums differs.
 """
 
 import os
@@ -46,10 +46,7 @@ _NO_PDL = frozenset(__import__("os").environ.get("VLLM_ML5_NO_PDL", "").split(",
 
 HQ = os.environ.get("VLLM_ML5_WIDE_HQ", "0") == "1"
 DEFER = os.environ.get("VLLM_ML5_WIDE_DEFER", "0") == "1"
-S8 = HQ and DEFER and os.environ.get("VLLM_ML5_WIDE_S8", "0") == "1"
-S8_MIN_ROWS = 256  # above the 128-token CUDA-graph sizes
-# Readers that take the quantized rows from trunk_fused.MIN_TOKENS rows on want the normed ones below it.
-KEEP_NORMED_BELOW = trunk_fused.MIN_TOKENS if trunk_fused.DECAY_BETA or trunk_fused.ROUTER else 0
+S8 = HQ and DEFER and trunk_fused.S8
 _LOGGED: list = []
 _T = torch.Tensor
 _HqOutputs = tuple[_T, _T, _T, _T, _T, _T, _T, _T, _T]
@@ -312,7 +309,8 @@ def _wide_hq(
     read2 = read_logit2 is not None
     qm = mode if num_tokens >= min_rows else 0
     qm2 = mode2 if read2 and num_tokens >= min_rows2 else 0
-    keep = num_tokens < KEEP_NORMED_BELOW
+    # readers of the quantized rows of another linear want the normed ones below its bound
+    keep = (trunk_fused.DECAY_BETA or trunk_fused.ROUTER) and num_tokens < trunk_fused.MIN_TOKENS
     sn = store_normed or qm == 0 or keep
     sn2 = read2 and (store_normed2 or qm2 == 0 or keep)
     if not read2:
@@ -328,7 +326,7 @@ def _wide_hq(
     if (
         S8
         and write
-        and num_tokens >= S8_MIN_ROWS
+        and num_tokens >= trunk_fused.MIN_TOKENS
         and (num_streams, hidden_size, streams.dtype, weight.dtype) == (3, 3072, torch.bfloat16, torch.bfloat16)
     ):
         trunk_fused.wide_pass(
@@ -338,7 +336,7 @@ def _wide_hq(
              (read_logit2, weight2, out2, q2, s2, ts2, eps2, qm2, sn2) if read2 else None),
             s8_in, s8_out)
         return outputs
-    assert not (s8_in or s8_out) or num_tokens < S8_MIN_ROWS, "INT8 streams need the CUDA kernel"
+    assert not (s8_in or s8_out) or num_tokens < trunk_fused.MIN_TOKENS, "INT8 streams need the CUDA kernel"
     if not _LOGGED:
         _LOGGED.append(1)
         from vllm.logger import init_logger

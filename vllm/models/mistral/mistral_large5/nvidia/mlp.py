@@ -173,7 +173,7 @@ def _relu2_w2_impl(x: torch.Tensor, clamp_scale: float, key: int, n: int) -> tor
 
     method, layer = _tm._REGISTRY[key]
     x2 = x.reshape(-1, x.shape[-1])
-    if x2.shape[0] >= _tm.MIN_TOKENS:
+    if x2.shape[0] >= trunk_fused.MIN_TOKENS:
         if not _RELU2_MX8_LOGGED:
             _RELU2_MX8_LOGGED.append(1)
             from vllm.logger import init_logger

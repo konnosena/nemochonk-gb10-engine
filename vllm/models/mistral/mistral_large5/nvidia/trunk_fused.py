@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright 2026 NemoChonk GB10 contributors
 """Prefill GEMMs of the trunk that end in the work of the next pass (kernels: csrc_gb10/tpf).
 
-They take inputs that arrive pre-quantized (VLLM_ML5_WIDE_HQ=1) and run from VLLM_ML5_TRUNK_MX8_MIN_TOKENS rows on, where
-the prefill twins (trunk_mx8.py) would; smaller calls and mixed batches keep the existing path.
+They take inputs that arrive pre-quantized (VLLM_ML5_WIDE_HQ=1) and run from MIN_TOKENS rows on, where the prefill
+twins (trunk_mx8.py) would; smaller calls and mixed batches keep the existing path. They never run in a CUDA graph: the
+GDP input projection reads the step's sequence table, and a replay would use the one of the captured step.
 
 VLLM_ML5_GDP_FUSE_IN=1 (default off): the GDP input projection of a prefill-only batch also does the causal conv, the
 SiLU and the L2 norms of q / k and stores q / k as INT8 + one FP32 scale per 128-value vector, v post-conv in BF16. The
@@ -41,12 +42,26 @@ W1 = os.environ.get("VLLM_ML5_W1_FUSE", "0") == "1"
 UP_W2 = os.environ.get("VLLM_ML5_UP_W2_FUSE", "0") == "1"
 DECAY_BETA = os.environ.get("VLLM_ML5_DECAY_BETA_FP4", "0") == "1"
 ROUTER = os.environ.get("VLLM_ML5_ROUTER_MX8", "0") == "1"
-MIN_TOKENS = int(os.environ.get("VLLM_ML5_TRUNK_MX8_MIN_TOKENS", "1024"))  # as trunk_mx8's twins
+S8 = os.environ.get("VLLM_ML5_WIDE_S8", "0") == "1"  # wide_hq.py
+MIN_TOKENS = int(os.environ.get("VLLM_ML5_TRUNK_MX8_MIN_TOKENS", "1024"))  # of all prefill twins, see set_min_tokens
 _NORM_EPS = 1e-6
 _LIB = None
 
 
+def set_min_tokens(compilation_config) -> None:
+    """With one of the flags on, start all prefill twins above the widest CUDA graph of the engine. One bound for all of
+    them, so that who writes pre-quantized rows or INT8 streams and who reads them go on making the same choice."""
+    global MIN_TOKENS
+    if not (GDP_IN or W1 or UP_W2 or DECAY_BETA or ROUTER or S8):
+        return
+    widest = compilation_config.max_cudagraph_capture_size or 0
+    MIN_TOKENS = max(MIN_TOKENS, widest + 1)
+    logger.info("Fused trunk passes from %d tokens on (widest CUDA graph: %d)", MIN_TOKENS, widest)
+
+
 def _lib():
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(f"a fused trunk pass got into a CUDA graph; they start at {MIN_TOKENS} tokens (set_min_tokens)")
     global _LIB
     if _LIB is None:
         lib = ctypes.CDLL(os.path.join(os.path.dirname(__file__), "tpf", "_tpf_C.so"))
@@ -192,7 +207,7 @@ def _w1_w2_impl(
 ) -> torch.Tensor:
     from vllm.models.mistral.mistral_large5.nvidia import mlp, trunk_mx8
 
-    if x.shape[0] < trunk_mx8.MIN_TOKENS:
+    if x.shape[0] < MIN_TOKENS:
         y = trunk_mx8._trunk_hq_linear_impl(x, q, s, ts, None, key1, 0)
         return mlp._relu2_w2_impl(y, clamp_scale, key2, n)
     return trunk_mx8._REGISTRY[key2][0]._mx8.run_q(*_w2_input(x, q, s, ts, clamp_scale, key1))
@@ -238,7 +253,7 @@ def _moe_outputs_impl(
     moe = _MOES[key]
     shared, up = moe.shared_experts, moe.routed_expert_up_proj
     rows, n = x.shape[0], moe.hidden_size
-    if rows < trunk_mx8.MIN_TOKENS:
+    if rows < MIN_TOKENS:
         return (
             up(moe.routed_expert_norm(routed))[0],
             _w1_w2_impl(x, q, s, ts, shared.clamp_scale, key1, key2, n),
@@ -263,7 +278,7 @@ direct_register_custom_op(op_name="ml5_moe_outputs", op_func=_moe_outputs_impl, 
 def moe_outputs(moe, routed, x) -> tuple[torch.Tensor, torch.Tensor] | None:
     """The two residual updates of a latent MoE (up_proj(norm(routed)), shared(x)), or None without its prefill twins.
 
-    From trunk_mx8.MIN_TOKENS rows on, the first is their sum and the second is zero with a row stride of 0.
+    From MIN_TOKENS rows on, the first is their sum and the second is zero with a row stride of 0.
     """
     from vllm.models.mistral.mistral_large5.nvidia import mlp, wide_hq
 

@@ -59,7 +59,7 @@ _MTP_PROF = __import__("os").environ.get("VLLM_ML5_MTP_PROF", "0") == "1"
 
 
 # round 11: VLLM_ML5_MTP_PRUNE=1 (default) -> a drafter forward of at least
-# VLLM_ML5_MTP_PRUNE_MIN_TOKENS rows (eager prefill steps; CUDA graphs end at 384 tokens) runs the K/V and indexer
+# VLLM_ML5_MTP_PRUNE_MIN_TOKENS rows (eager prefill steps only, not inside a CUDA graph) runs the K/V and indexer
 # cache writes and the attention for every row, but the attention output projection, the FFN / MoE and the final norm
 # only for the rows the speculator reads (each request's last token, MTPSpeculator.set_prefill_rows): no other row of
 # the drafter output is read (the draft logits and the next draft step's hidden state come from those rows only).

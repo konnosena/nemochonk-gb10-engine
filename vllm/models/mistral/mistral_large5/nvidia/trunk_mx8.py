@@ -6,8 +6,8 @@ VLLM_ML5_TRUNK_MX8=1 (default off): for the GDP wqkv_gate / o_proj, the shared e
 dense FFN w1 / w2, the INT4 W4A16 weights stay for decode, and an MXFP8 copy (e4m3 + one E8M0 scale per
 32 input channels, scale 2^ceil(log2(amax / 448)) = the checkpoint's rule) is added. The copy runs on the
 same Humming MXFP8 W8A8 GEMM as the attention / latent projections (activations quantized dynamically
-per 32, MMA kind::mxf8f6f4) and is used when a call has >= VLLM_ML5_TRUNK_MX8_MIN_TOKENS rows (default
-1024). Decode CUDA graphs are captured at <= 128 tokens, so they always take the INT4 path.
+per 32, MMA kind::mxf8f6f4) and is used when a call has >= trunk_fused.MIN_TOKENS rows
+(VLLM_ML5_TRUNK_MX8_MIN_TOKENS, default 1024). CUDA graphs of that size may contain it: it reads nothing but its input.
 
 Memory: one byte per weight + 1/32 byte of scale, i.e. ~2.85 GiB for this model (all four targets); vLLM
 profiles after loading, so the KV-cache pool shrinks by that much. VLLM_ML5_TRUNK_MX8_TARGETS selects a
@@ -41,7 +41,6 @@ from vllm.models.mistral.mistral_large5.nvidia import trunk_fused
 logger = init_logger(__name__)
 
 ENABLED = os.environ.get("VLLM_ML5_TRUNK_MX8", "0").lower() in ("1", "true")
-MIN_TOKENS = int(os.environ.get("VLLM_ML5_TRUNK_MX8_MIN_TOKENS", "1024"))
 WIDE_HQ = os.environ.get("VLLM_ML5_WIDE_HQ", "0") == "1"
 TARGETS = frozenset(
     t.strip()
@@ -56,8 +55,8 @@ FP4_SCALE = os.environ.get("VLLM_ML5_TRUNK_FP4_SCALE", "mse").strip().lower()
 # round 11: VLLM_ML5_MTP_TWIN=1 -> the MTP drafter's input projection (eagle_linear, INT4 for decode)
 # also gets a twin (target "mtp_in"; NVFP4 if "mtp_in" is in VLLM_ML5_TRUNK_FP4)
 MTP_TWIN = os.environ.get("VLLM_ML5_MTP_TWIN", "1") == "1"
-if MIN_TOKENS <= 128:
-    raise ValueError("VLLM_ML5_TRUNK_MX8_MIN_TOKENS must stay above the 128-token CUDA-graph sizes")
+if trunk_fused.MIN_TOKENS <= 128:
+    raise ValueError("VLLM_ML5_TRUNK_MX8_MIN_TOKENS must be above 128: decode batches are for the INT4 weights")
 
 _stats = {"layers": 0, "bytes": 0, "by_target": {}}
 
@@ -471,7 +470,7 @@ def quantize_nvfp4_rows(weight: torch.Tensor, device: torch.device, mode: str = 
 
 
 class _Mx8TwinMixin:
-    """INT4 online method + MXFP8 twin for calls with >= MIN_TOKENS rows."""
+    """INT4 online method + MXFP8 twin for calls with >= trunk_fused.MIN_TOKENS rows."""
 
     _mx8: _Mx8Twin | None = None
     _mx8_target: str = "?"
@@ -517,7 +516,7 @@ class _Mx8TwinMixin:
             self._mx8_key = len(_REGISTRY)  # registered before torch.compile traces apply()
             if WIDE_HQ and (self._tiles or _hq_capable(self._mx8)) and getattr(layer, "tp_size", 1) == 1:
                 # round 9: the wide norm may hand this layer its input pre-quantized
-                layer._ml5_hq = (3 if self._fp4 else 2, MIN_TOKENS)
+                layer._ml5_hq = (3 if self._fp4 else 2, trunk_fused.MIN_TOKENS)
             _REGISTRY.append((self, layer))
             _stats["layers"] += 1
             _stats["bytes"] += nbytes
@@ -530,7 +529,7 @@ class _Mx8TwinMixin:
                     _stats["layers"],
                     _stats["bytes"] / 2**30,
                     ", ".join(f"{k} {v / 2**30:.3f}" for k, v in sorted(bt.items())),
-                    MIN_TOKENS,
+                    trunk_fused.MIN_TOKENS,
                 )
         super().process_weights_after_loading(layer)  # type: ignore[misc]
 
@@ -557,7 +556,7 @@ _REGISTRY: list = []
 def _trunk_mx8_linear_impl(x: torch.Tensor, bias: torch.Tensor | None, key: int,
                            n: int) -> torch.Tensor:
     method, layer = _REGISTRY[key]
-    if x.numel() >= MIN_TOKENS * x.shape[-1]:
+    if x.numel() >= trunk_fused.MIN_TOKENS * x.shape[-1]:
         if not _stats.get("dispatched"):
             _stats["dispatched"] = True
             logger.info("TRUNK_MX8: first MXFP8 dispatch (%d rows, %s)", x.numel() // x.shape[-1],
@@ -579,9 +578,9 @@ _trunk_mx8_linear_op = eager_bypass_custom_op("ml5_trunk_mx8_linear", _trunk_mx8
 
 def _trunk_hq_linear_impl(x: torch.Tensor, q: torch.Tensor, s: torch.Tensor, ts: torch.Tensor,
                           bias: torch.Tensor | None, key: int, n: int) -> torch.Tensor:
-    """Same row-count rule as wide_hq's norm op: from MIN_TOKENS rows on, q/s/ts hold the input."""
+    """Same row-count rule as wide_hq's norm op: from trunk_fused.MIN_TOKENS rows on, q/s/ts hold the input."""
     method, layer = _REGISTRY[key]
-    if x.shape[0] >= MIN_TOKENS:
+    if x.shape[0] >= trunk_fused.MIN_TOKENS:
         # a GEMM that also does the next pass's work (trunk_fused.py), when it takes this batch
         fused = getattr(layer, "_ml5_prefill_gemm", None)
         out = None if fused is None else fused(method._mx8, q, s, ts)

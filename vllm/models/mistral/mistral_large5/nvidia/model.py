@@ -826,7 +826,7 @@ class MistralLarge5Model(nn.Module):
 
         s8 = (
             _hq.S8
-            and moe_side_stream is None
+            and all(layer.routed_moe_overlap is None for layer in self.layers[self.start_layer : self.end_layer])
             and not fuse_wide_ar
             and parallel_config.world_size == 1
             and not self.residual_in_fp32

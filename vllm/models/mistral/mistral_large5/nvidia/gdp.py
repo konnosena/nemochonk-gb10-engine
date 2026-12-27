@@ -1398,7 +1398,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         overflow = metadata.overflow_rows
         if overflow is not None:
             states = self.overflow_states
-            assert states is not None
+            assert states is not None and num_windows <= len(states.conv_rows)
             overflow = overflow[:num_windows]
             num_inputs = self.conv_kernel_size - 1
             states.load_history(

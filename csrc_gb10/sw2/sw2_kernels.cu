@@ -6,7 +6,8 @@
 // the rows k of W2 whose h[k] is zero in every slot routed to an expert contribute nothing and
 // are skipped. W2 is stored k-major so that each k row is contiguous:
 //   W  : uint8 [E, K, N/2]   byte j of row k: low nibble = column j, high nibble = column j + N/2
-//   Sc : uint8 [E, K/32, N]  E8M0 block scale of (k-group, column)
+//   Sc : uint8 [E, K/32, N]  E8M0 block scale of (k-group, column), or packed (scales within 112..127):
+//        uint8 [E, K/32, N/2]  the low 4 bits of each scale byte, nibbles as in W
 // Values and scales are the checkpoint's MXFP4 bytes, only re-ordered (exact).
 //
 // sw2_sparse: one CTA per (moe_align block of <= BM slots of one expert, K split).
@@ -28,15 +29,11 @@ constexpr int N = 768;            // expert output (latent) dim
 constexpr int HALF = N / 2;       // bytes per W row
 constexpr int TPR = HALF / 4;     // 96 threads per row-team, 4 bytes (8 columns) each
 constexpr int BM = 8;             // max slots per align block
-constexpr int KC = 512;           // k staged per smem tile
-constexpr int U = 8;              // rows in flight per thread
+constexpr int KC = 1024;          // k staged per smem tile
 
 struct __align__(16) Smem {
   union {
-    struct {
-      uint16_t h[BM][KC];         // 8 KB raw bf16 bits of the h tile
-      float hc[KC][BM];           // 16 KB fp32 h of the active rows (compacted)
-    } t;
+    uint16_t h[KC][BM];           // 16 KB raw bf16 bits of the h tile
     float red[BM][N];             // 24 KB team reduction
   } u;
   uint16_t act[KC];
@@ -66,22 +63,25 @@ __device__ __forceinline__ void decode8(uint32_t w, float (&f)[8]) {
 }
 
 // scale multipliers 2^(sb-1) for the 8 columns of decode8 (sb <= 128 checked at load)
+template <bool PACKED>
 __device__ __forceinline__ void scales8(uint32_t slo, uint32_t shi, float (&s)[8]) {
 #pragma unroll
   for (int c = 0; c < 8; ++c) {
     const int p = c >> 1, q = c & 1;
-    const int byte = (p >> 1) + 2 * q;
-    const uint32_t word = (p & 1) ? shi : slo;
-    const uint32_t sb = (word >> (8 * byte)) & 0xFFu;
+    const int bit = 8 * ((p >> 1) + 2 * q);
+    const uint32_t sb = PACKED ? 0x70u | ((slo >> (bit + 4 * (p & 1))) & 0xFu)
+                               : (((p & 1) ? shi : slo) >> bit) & 0xFFu;
     s[c] = __uint_as_float((sb + 126u) << 23);
   }
 }
 
-template <int NVB>
+template <int NVB, bool PACKED>
 __device__ __forceinline__ void run_rows(const Smem& sm, int a_beg, int a_end, int lt,
                                          const uint8_t* __restrict__ We,
                                          const uint8_t* __restrict__ Se, int kc,
                                          float (&acc)[BM][8]) {
+  // rows in flight per thread: more would spill registers
+  constexpr int U = PACKED ? 8 : 6;
   int cur_g = -1;
   float sm8[8];
 #pragma unroll
@@ -94,46 +94,40 @@ __device__ __forceinline__ void run_rows(const Smem& sm, int a_beg, int a_end, i
       if (a < a_end) {
         const int k = kc + sm.act[a];
         wv[u] = __ldg(reinterpret_cast<const unsigned int*>(We + (size_t)k * HALF) + lt);
-        const unsigned int* sp = reinterpret_cast<const unsigned int*>(Se + (size_t)(k >> 5) * N);
+        const unsigned int* sp = reinterpret_cast<const unsigned int*>(
+            Se + (size_t)(k >> 5) * (PACKED ? HALF : N));
         slo[u] = __ldg(sp + lt);
-        shi[u] = __ldg(sp + TPR + lt);
+        if (!PACKED) shi[u] = __ldg(sp + TPR + lt);
       }
     }
 #pragma unroll
     for (int u = 0; u < U; ++u) {
       const int a = a0 + u;
       if (a < a_end) {
-        const int g = (kc + sm.act[a]) >> 5;
+        const int kl = sm.act[a], g = (kc + kl) >> 5;
         if (g != cur_g) {
           cur_g = g;
-          scales8(slo[u], shi[u], sm8);
+          scales8<PACKED>(slo[u], shi[u], sm8);
         }
-        float hv[NVB];
-        const float4* hp = reinterpret_cast<const float4*>(&sm.u.t.hc[a][0]);
-        {
-          const float4 h0 = hp[0];
-          hv[0] = h0.x;
-          if (NVB > 1) hv[1] = h0.y;
-          if (NVB > 2) { hv[2] = h0.z; hv[3] = h0.w; }
-        }
-        if (NVB > 4) {
-          const float4 h1 = hp[1];
-          hv[4] = h1.x; hv[5] = h1.y; hv[6] = h1.z; hv[7] = h1.w;
-        }
+        const uint4 hr = *reinterpret_cast<const uint4*>(&sm.u.h[kl][0]);
+        const uint32_t hw[4] = {hr.x, hr.y, hr.z, hr.w};
         float f[8];
         decode8(wv[u], f);
 #pragma unroll
-        for (int c = 0; c < 8; ++c) {
-          const float wf = f[c] * sm8[c];
+        for (int c = 0; c < 8; ++c) f[c] *= sm8[c];
 #pragma unroll
-          for (int i = 0; i < NVB; ++i) acc[i][c] = fmaf(hv[i], wf, acc[i][c]);
+        for (int i = 0; i < NVB; ++i) {
+          const float hv =
+              __uint_as_float((i & 1) ? hw[i >> 1] & 0xFFFF0000u : hw[i >> 1] << 16);
+#pragma unroll
+          for (int c = 0; c < 8; ++c) acc[i][c] = fmaf(hv, f[c], acc[i][c]);
         }
       }
     }
   }
 }
 
-template <int TEAMS>
+template <int TEAMS, bool PACKED>
 __global__ void __launch_bounds__(TPR * TEAMS, 4 / TEAMS)
 sw2_sparse_kernel(const __nv_bfloat16* __restrict__ h, int ldh,
                   const int32_t* __restrict__ sorted_ids,
@@ -145,9 +139,8 @@ sw2_sparse_kernel(const __nv_bfloat16* __restrict__ h, int ldh,
   constexpr int NT = TPR * TEAMS;
   __shared__ Smem sm;
   const int b = blockIdx.x, ks = blockIdx.y, tid = threadIdx.x;
-  if (b * align_bs >= __ldg(ntp)) return;
-  const int e = __ldg(expert_ids + b);
-  if (e < 0) return;
+  const int num_slots = __ldg(ntp), e = __ldg(expert_ids + b);
+  if (b * align_bs >= num_slots || e < 0) return;
   if (tid == 0) {
     int nv = 0;
     for (int i = 0; i < align_bs && i < BM; ++i) {
@@ -169,17 +162,22 @@ sw2_sparse_kernel(const __nv_bfloat16* __restrict__ h, int ldh,
     for (int c = 0; c < 8; ++c) acc[i][c] = 0.f;
 
   const uint8_t* We = W + (size_t)e * K * HALF;
-  const uint8_t* Se = Sc + (size_t)e * (K / 32) * N;
+  const uint8_t* Se = Sc + (size_t)e * (K / 32) * (PACKED ? HALF : N);
   const int kbeg = ks * kper, kend = min(K, kbeg + kper);
   unsigned long long nact_total = 0;
 
   for (int kc = kbeg; kc < kend; kc += KC) {
     const int kcn = min(KC, kend - kc);
     const int vpr = kcn / 8;  // 16-byte vectors per slot row
-    for (int v = tid; v < nv * vpr; v += NT) {
+    for (int v = tid; v < BM * vpr; v += NT) {
       const int i = v / vpr, j = v - i * vpr;
-      const uint4* src = reinterpret_cast<const uint4*>(h + (size_t)sm.slot[i] * ldh + kc) + j;
-      reinterpret_cast<uint4*>(&sm.u.t.h[i][0])[j] = __ldg(src);
+      uint4 x = make_uint4(0, 0, 0, 0);
+      if (i < nv) {
+        x = __ldg(reinterpret_cast<const uint4*>(h + (size_t)sm.slot[i] * ldh + kc) + j);
+      }
+      const uint32_t xw[4] = {x.x, x.y, x.z, x.w};
+#pragma unroll
+      for (int c = 0; c < 8; ++c) sm.u.h[8 * j + c][i] = (uint16_t)(xw[c >> 1] >> (16 * (c & 1)));
     }
     __syncthreads();
     int nact = 0;
@@ -187,7 +185,8 @@ sw2_sparse_kernel(const __nv_bfloat16* __restrict__ h, int ldh,
       const int kl = k0 + tid;
       bool f = false;
       if (kl < kcn) {
-        for (int i = 0; i < nv; ++i) f |= (sm.u.t.h[i][kl] & 0x7FFF) != 0;
+        const uint4 x = *reinterpret_cast<const uint4*>(&sm.u.h[kl][0]);
+        f = ((x.x | x.y | x.z | x.w) & 0x7FFF7FFFu) != 0;
       }
       const unsigned bal = __ballot_sync(0xffffffffu, f);
       if (lane == 0) sm.wcnt[warp] = __popc(bal);
@@ -203,22 +202,12 @@ sw2_sparse_kernel(const __nv_bfloat16* __restrict__ h, int ldh,
       nact += tot;
       __syncthreads();
     }
-    for (int a = tid; a < nact; a += NT) {
-      const int kl = sm.act[a];
-#pragma unroll
-      for (int i = 0; i < BM; ++i) {
-        float v = 0.f;
-        if (i < nv) v = __uint_as_float(((uint32_t)sm.u.t.h[i][kl]) << 16);
-        sm.u.t.hc[a][i] = v;
-      }
-    }
-    __syncthreads();
     const int chunk = (nact + TEAMS - 1) / TEAMS;
     const int a_beg = min(nact, team * chunk), a_end = min(nact, a_beg + chunk);
-    if (nv == 1) run_rows<1>(sm, a_beg, a_end, lt, We, Se, kc, acc);
-    else if (nv == 2) run_rows<2>(sm, a_beg, a_end, lt, We, Se, kc, acc);
-    else if (nv <= 4) run_rows<4>(sm, a_beg, a_end, lt, We, Se, kc, acc);
-    else run_rows<8>(sm, a_beg, a_end, lt, We, Se, kc, acc);
+    if (nv == 1) run_rows<1, PACKED>(sm, a_beg, a_end, lt, We, Se, kc, acc);
+    else if (nv == 2) run_rows<2, PACKED>(sm, a_beg, a_end, lt, We, Se, kc, acc);
+    else if (nv <= 4) run_rows<4, PACKED>(sm, a_beg, a_end, lt, We, Se, kc, acc);
+    else run_rows<8, PACKED>(sm, a_beg, a_end, lt, We, Se, kc, acc);
     nact_total += nact;
     __syncthreads();
   }
@@ -284,12 +273,12 @@ extern "C" {
 
 int sw2_n() { return N; }
 int sw2_bm() { return BM; }
-int sw2_layout() { return 2; }  // 2 = split nibble packing (low = col j, high = col j + N/2)
+int sw2_layout() { return 3; }  // 3 = split nibble packing (low = col j, high = col j + N/2), packed scales
 
 // grid = (nblocks, ksplit); nblocks must cover every block below *ntp (<= num slots).
 int sw2_sparse_launch(const void* h, int ldh, const void* sorted_ids, const void* expert_ids,
-                      const void* ntp, int align_bs, const void* W, const void* Sc, void* P,
-                      int S, int K, int ksplit, int nblocks, int teams, void* stats,
+                      const void* ntp, int align_bs, const void* W, const void* Sc, int packed,
+                      void* P, int S, int K, int ksplit, int nblocks, int teams, void* stats,
                       void* stream) {
   if (align_bs > BM || K % (32 * ksplit) != 0 || (K / ksplit) % 8 != 0 || ldh % 8 != 0) return 1;
   if (nblocks <= 0) return 0;
@@ -300,8 +289,8 @@ int sw2_sparse_launch(const void* h, int ldh, const void* sorted_ids, const void
         (const int32_t*)ntp, align_bs, (const uint8_t*)W, (const uint8_t*)Sc, (float*)P, S, K,
         K / ksplit, (unsigned long long*)stats);
   };
-  if (teams == 2) args(sw2_sparse_kernel<2>, TPR * 2);
-  else if (teams == 4) args(sw2_sparse_kernel<4>, TPR * 4);
+  if (teams == 2) packed ? args(sw2_sparse_kernel<2, true>, TPR * 2) : args(sw2_sparse_kernel<2, false>, TPR * 2);
+  else if (teams == 4) packed ? args(sw2_sparse_kernel<4, true>, TPR * 4) : args(sw2_sparse_kernel<4, false>, TPR * 4);
   else return 2;
   return (int)cudaGetLastError();
 }

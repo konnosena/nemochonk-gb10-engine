@@ -12,6 +12,9 @@ WY prep and recurrence kernels then read 1/2 of the q / k bytes, once instead of
 projections (the conv history) are only kept for the last 3 rows of each sequence and before a prefix-cache checkpoint.
 Needs VLLM_ML5_GDP_WY=1, _CONV_FUSE=1, _WY_CPREP=1, _WY_CUDA_RECUR=1.
 
+VLLM_ML5_GDP_FUSE_WY=1 (default off): behind that projection, prep and recurrence run as one kernel
+(csrc_gb10/wyp/wyf_kernels.cu), with no triangular factors in global memory.
+
 VLLM_ML5_UP_W2_FUSE=1 (default off): the latent up-projection and the shared experts' w2 run as one GEMM over both inputs
 side by side (K = latent + intermediate), so their sum is accumulated in FP32 and the residual write reads one update
 instead of two. The latent RMSNorm writes the GEMM's MXFP8 input. Needs VLLM_ML5_RELU2_MX8=1 and VLLM_ML5_WIDE_DEFER=1.
@@ -20,6 +23,10 @@ VLLM_ML5_DECAY_BETA_FP4=1 (default off): the GDP decay / beta projection reads t
 with its weight as a sum of two NVFP4 terms. VLLM_ML5_ROUTER_MX8=1 (default off): the router reads the latent
 down-projection's MXFP8 rows, with an MXFP8 weight and FP32 logits. Each was the only reader of a BF16 copy of the normed
 rows, which prefill then no longer writes.
+
+VLLM_ML5_WIDE_S8=1 (default off, wide_hq.py): the residual streams stay in INT8 between the blocks, the GDP output
+projection and the MoE output GEMM write INT8 updates, and the pass that stores the streams also leaves their share of the
+next block's second read, so that the pass after the mixer reads one row of 3,072 values instead of three.
 
 VLLM_ML5_W1_FUSE=1 (default off): the w1 GEMM of the shared experts / dense FFN applies the clamped ReLU^2 and writes
 w2's MXFP8 input (same bits as VLLM_ML5_RELU2_MX8, which must be on).
@@ -38,6 +45,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 logger = init_logger(__name__)
 
 GDP_IN = os.environ.get("VLLM_ML5_GDP_FUSE_IN", "0") == "1"
+GDP_WY = os.environ.get("VLLM_ML5_GDP_FUSE_WY", "0") == "1"
 W1 = os.environ.get("VLLM_ML5_W1_FUSE", "0") == "1"
 UP_W2 = os.environ.get("VLLM_ML5_UP_W2_FUSE", "0") == "1"
 DECAY_BETA = os.environ.get("VLLM_ML5_DECAY_BETA_FP4", "0") == "1"
@@ -72,9 +80,7 @@ def _lib():
         lib.tpf_gemm_relu2.argtypes = [*gemm, vp, vp, f, vp]
         lib.tpf_gemm_gdp.argtypes = [
             *gemm, vp, ll, i, i, vp, ll, vp, ll, ll, ll, vp, vp, vp, i, vp, vp, vp, f, vp]
-        read = [vp, vp, vp, ll, vp, vp, vp, f, i, i]  # logits, norm weight, normed, stride, q, scales, eps, mode, store
-        lib.tpf_wide.argtypes = [
-            vp, ll, vp, ll, vp, vp, f, vp, ll, vp, ll, vp, vp, f, vp, *read, *read, i, i, i, i, vp]
+        lib.tpf_wide.argtypes = [ctypes.POINTER(_WidePrm), i, i, i, i, vp]
         lib.tpf_conv_state.argtypes = [vp, vp, ll, ll, ll, vp, vp, vp, i, i, vp]
         _LIB = lib
     return _LIB
@@ -131,50 +137,94 @@ def wants_tiles(target: str, prefix: str) -> bool:
     """Whether trunk_mx8's twin for this linear goes to a GEMM of this module."""
     if target == "gdp_in":
         return GDP_IN
+    if target == "gdp_out":
+        from vllm.models.mistral.mistral_large5.nvidia import gated_hq
+
+        return S8 and gated_hq.GATED_HQ
     if prefix.endswith(".w1"):
         return W1
     return UP_W2 and target == "shared"
 
 
+def write_s8_update(linear) -> bool:
+    """Have this linear, if it has a TileTwin, write its output as an INT8 update for wide_pass from MIN_TOKENS rows on."""
+    if not getattr(linear.quant_method, "_tiles", False):
+        return False
+    linear._ml5_prefill_gemm = lambda twin, q, s, ts: _gemm(twin, q, s, ts, s8=True)
+    return True
+
+
 def _gemm(
-    a: TileTwin, qa, sa, tsa=None, b: TileTwin | None = None, qb=None, sb=None, dtype=torch.bfloat16
+    a: TileTwin, qa, sa, tsa=None, b: TileTwin | None = None, qb=None, sb=None, dtype=torch.bfloat16, s8: bool = False
 ) -> torch.Tensor:
-    """a(qa), or a(qa) + b(qb) summed in FP32 for two twins of one format, output size and global scale; BF16 or FP32."""
+    """a(qa), or a(qa) + b(qb) summed in FP32 for two twins of one format, output size and global scale; BF16 or FP32,
+    or with s8 an INT8 update for wide_pass (values and BF16 scales in the first part of the BF16 rows)."""
     out = torch.empty((qa.shape[0], a.output_size), dtype=dtype, device=qa.device)
     second = (None, None, None, 0) if b is None else (qb.data_ptr(), sb.data_ptr(), b.tiles.data_ptr(), b.k_bytes)
     rc = _lib().tpf_gemm_plain(*a.args(qa.shape[0], qa, sa, tsa), *second, out.data_ptr(), a.output_size,
-                               int(dtype == torch.float32), _stream(qa))
+                               2 if s8 else int(dtype == torch.float32), _stream(qa))
     _check(rc, "tpf_gemm_plain")
     return out
 
 
-# ---- wide-residual pass
+# ---- wide-residual pass (the structs of tpf_wide.cuh)
 
 
-def wide_pass(streams, new_streams, write: int, connection, update, extra, deferred, reads, s8_in, s8_out) -> None:
-    """wide_hq's kernel for a call with a write (`write`: its WRITE); fills new_streams and the reads' outputs."""
+def _struct(name: str, **fields) -> type:
+    return type(name, (ctypes.Structure,), {"_fields_": list(fields.items())})
+
+
+_P, _I, _F, _L = ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_longlong
+_WideRead = _struct("_WideRead", weight=_P, normed=_P, ld=_L, q=_P, qs=_P, ts=_P, eps=_F, mode=_I, store_normed=_I)
+_WideUpdate = _struct("_WideUpdate", x=_P, bytes=_L, s8=_I)
+_WideWrite = _struct("_WideWrite", wl=_P, rl=_P, forget=_F)
+_WidePrm = _struct(
+    "_WidePrm", st=_P, st_bytes=_L, u0=_WideUpdate, u=_WideUpdate, ux=_WideUpdate, out=_P, w0=_WideWrite, w=_WideWrite,
+    read_logit=_P * 2, r=_WideRead * 2, next_rl=_P, next_logit=_P, next_forget=_F, rows=_I)
+
+
+def _ptr(x: torch.Tensor | None) -> int | None:
+    return None if x is None or not x.numel() else x.data_ptr()
+
+
+def _wide_update(x: torch.Tensor | None, s8: bool = False) -> _WideUpdate:
+    """None or a row stride of 0: no update."""
+    if x is None or not x.stride(0):
+        return _WideUpdate()
+    return _WideUpdate(x.data_ptr(), x.stride(0) * x.element_size(), int(s8))
+
+
+def _wide_write(connection) -> _WideWrite:
+    if connection is None:
+        return _WideWrite()
     write_logit, retention_logit, forget = connection
-    write_logit0, retention_logit0, forget0, update0 = deferred or (None, None, 0.0, None)
+    return _WideWrite(write_logit.data_ptr(), retention_logit.data_ptr(), forget)
 
-    def ptr(x):
-        return None if x is None or not x.numel() else x.data_ptr()
 
-    def stride(x):
-        return 0 if x is None else x.stride(0)
+def wide_pass(
+    streams, new_streams, write: int, connection, update, extra, deferred, reads, s8_in, s8_out, *,
+    premix_in=False, premix=None, s8_updates=(False, False),
+) -> None:
+    """wide_hq's kernel for a call with a write (`write`: its WRITE); fills new_streams and the reads' outputs.
 
-    def read(r):
+    premix (the next pass's retention logits, forget and read logits; needs s8_out): also leave the streams' share of that
+    pass's read; premix_in: take it instead of the streams (write 2). s8_updates: update, deferred update are INT8."""
+    prm = _WidePrm(st=streams.data_ptr(), st_bytes=streams.stride(0) * streams.element_size(),
+                   u=_wide_update(update, s8_updates[0]), ux=_wide_update(extra), out=_ptr(new_streams),
+                   w=_wide_write(connection), rows=streams.shape[0])
+    if deferred is not None:
+        prm.w0, prm.u0 = _wide_write(deferred[:3]), _wide_update(deferred[3], s8_updates[1])
+    if premix is not None:
+        prm.next_rl, prm.next_forget, prm.next_logit = premix[0].data_ptr(), premix[1], premix[2].data_ptr()
+    for i, r in enumerate(reads):
         if r is None:
-            return (None, None, None, 0, None, None, None, 0.0, 0, 0)
+            continue
         logit, weight, out, q, s, ts, eps, mode, store = r
-        return (ptr(logit), ptr(weight), ptr(out), stride(out), ptr(q), ptr(s), ptr(ts), eps, mode, int(store))
-
-    rc = _lib().tpf_wide(
-        ptr(streams), streams.stride(0) * streams.element_size(),
-        ptr(update0), stride(update0), ptr(write_logit0), ptr(retention_logit0), forget0,
-        ptr(update), stride(update), ptr(extra) if stride(extra) else None, stride(extra),
-        ptr(write_logit), ptr(retention_logit), forget,
-        ptr(new_streams), *read(reads[0]), *read(reads[1]),
-        streams.shape[0], write, int(s8_in), int(s8_out), _stream(streams))
+        prm.read_logit[i] = logit.data_ptr()
+        prm.r[i] = _WideRead(weight.data_ptr(), _ptr(out), out.stride(0) if out.numel() else 0, _ptr(q), _ptr(s), _ptr(ts),
+                             eps, mode, int(store))
+    rc = _lib().tpf_wide(ctypes.byref(prm), write, int(reads[1] is not None), 2 if premix_in else int(s8_in), int(s8_out),
+                         _stream(streams))
     _check(rc, "tpf_wide")
 
 
@@ -247,7 +297,7 @@ def register_moe(moe) -> int:
 
 def _moe_outputs_impl(
     routed: torch.Tensor, x: torch.Tensor, q: torch.Tensor, s: torch.Tensor, ts: torch.Tensor,
-    key: int, key1: int, key2: int,
+    key: int, key1: int, key2: int, s8: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     from vllm.models.mistral.mistral_large5.nvidia import trunk_mx8, wide_hq
 
@@ -264,11 +314,11 @@ def _moe_outputs_impl(
     q1, s1 = wide_hq.norm_mx8(routed, norm.weight, norm.variance_epsilon)
     if (up_tiles := _UP_TILES.get(key)) is None:
         up_tiles = _UP_TILES[key] = TileTwin.from_humming(up)
-    out = _gemm(up_tiles, q1, s1, None, trunk_mx8._REGISTRY[key2][0]._mx8, q2, s2)
+    out = _gemm(up_tiles, q1, s1, None, trunk_mx8._REGISTRY[key2][0]._mx8, q2, s2, s8=s8)
     return out, out.new_zeros((1, n)).expand(rows, n)
 
 
-def _moe_outputs_fake(routed, x, q, s, ts, key, key1, key2):
+def _moe_outputs_fake(routed, x, q, s, ts, key, key1, key2, s8):
     n = _MOES[key].hidden_size
     return x.new_empty((x.shape[0], n)), x.new_empty((x.shape[0], n))
 
@@ -276,20 +326,30 @@ def _moe_outputs_fake(routed, x, q, s, ts, key, key1, key2):
 direct_register_custom_op(op_name="ml5_moe_outputs", op_func=_moe_outputs_impl, fake_impl=_moe_outputs_fake)
 
 
-def moe_outputs(moe, routed, x) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """The two residual updates of a latent MoE (up_proj(norm(routed)), shared(x)), or None without its prefill twins.
-
-    From MIN_TOKENS rows on, the first is their sum and the second is zero with a row stride of 0.
-    """
+def fuses_outputs(moe) -> bool:
+    """Whether the up-projection and the shared w2 of this MistralLatentMoE have the twins for moe_outputs."""
     from vllm.models.mistral.mistral_large5.nvidia import mlp, wide_hq
 
     shared = moe.shared_experts
-    if not (UP_W2 and mlp.RELU2_MX8 and wide_hq.DEFER) or shared.w2.tp_size > 1:
+    return (
+        UP_W2 and mlp.RELU2_MX8 and wide_hq.DEFER and shared.w2.tp_size == 1 and shared.w1.bias is None
+        and getattr(shared.w1, "_ml5_hq", (0, 0))[0] != 0 and mlp._w2_mx8_key(shared.w2) >= 0
+        and getattr(moe.routed_expert_up_proj, "_ml5_hq", (0, 0))[0] == 2)
+
+
+def moe_outputs(moe, routed, x) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """The two residual updates of a latent MoE (up_proj(norm(routed)), shared(x)), or None if not fuses_outputs(moe).
+
+    From MIN_TOKENS rows on, the first is their sum (moe.s8_update: as an INT8 update) and the second is zero with a row
+    stride of 0.
+    """
+    from vllm.models.mistral.mistral_large5.nvidia import mlp
+
+    shared = moe.shared_experts
+    if not fuses_outputs(moe) or (key1 := _w1_key(shared.w1, x)) < 0:
         return None
-    key1, key2 = _w1_key(shared.w1, x), mlp._w2_mx8_key(shared.w2)
-    if key1 < 0 or key2 < 0 or getattr(moe.routed_expert_up_proj, "_ml5_hq", (0, 0))[0] != 2:
-        return None
-    return torch.ops.vllm.ml5_moe_outputs(routed, x.normed, x.data, x.scale, x.ts, moe.fused_key, key1, key2)
+    return torch.ops.vllm.ml5_moe_outputs(
+        routed, x.normed, x.data, x.scale, x.ts, moe.fused_key, key1, mlp._w2_mx8_key(shared.w2), moe.s8_update)
 
 
 # ---- router and decay / beta projection on the quantized rows
@@ -477,6 +537,19 @@ def gdp_input(gdp, twin, xq, xs, xts) -> torch.Tensor | None:
 
 
 _LOGGED: list = []
+_LIBWYF = None
+
+
+def _libwyf():
+    global _LIBWYF
+    if _LIBWYF is None:
+        lib = ctypes.CDLL(os.path.join(os.path.dirname(__file__), "wyp", "_wyf_C.so"))
+        vp, i, f, ll = ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_longlong
+        lib.wyf_launch.argtypes = [
+            vp, ll, ll, vp, ll, vp, ll, i, vp, ll, i, vp, vp, f, i, f, vp, ll,
+            vp, ll, ll, vp, vp, vp, i, vp, vp, ll, ll, i, vp]
+        _LIBWYF = lib
+    return _LIBWYF
 
 
 def gdp_prefill(gdp, metadata, fused: FusedRows, decay, beta_logits, output) -> None:
@@ -503,27 +576,33 @@ def gdp_prefill(gdp, metadata, fused: FusedRows, decay, beta_logits, output) -> 
         ck_states = ssm_state.new_empty(n_rows, *ssm_state.shape[1:])
         ck = (chunks, ck_states[row0:])
     a_log, dt_bias = gdp.A_log.float().contiguous(), gdp.dt_bias.float().contiguous()
-    n_chunks = -(-output.shape[0] * n_house // wy._BT) + n_seq
-    t_scr = x.new_empty((n_chunks, heads, wy._BT, wy._BT))
-    m_scr = x.new_empty((n_chunks, heads, 32, wy._BT))
 
-    no_conv = (None, None, None, 0, None, None, None, 0, 0, 0)  # filters, states: the projection used them
     gates = (
         decay.data_ptr(), decay.stride(0), int(decay.dtype == torch.float32),
         beta_logits.data_ptr(), beta_logits.stride(0), int(beta_logits.dtype == torch.float32),
         a_log.data_ptr(), dt_bias.data_ptr(), gdp.decay_lower_bound or 0.0, int(gdp.decay_lower_bound is not None))
     seqs = (slots.data_ptr(), has.data_ptr(), cu.data_ptr(), n_seq)
     qk8 = (x.data_ptr(), 2 * x.stride(0), nqk)
-    rc = wy._libwyp().wyp_launch(
-        None, None, None, 0, *no_conv, *seqs, *gates, _NORM_EPS, None, None, None, 0,
-        t_scr.data_ptr(), m_scr.data_ptr(), heads, n_chunks, *qk8, stream)
-    _check(rc, "wyp_launch")
-    rc = wy._libwyr().wyr_launch(
-        None, 0, None, 0, None, None, x[:, nqk:].data_ptr(), x.stride(0), *no_conv, *gates, dim_k**-0.5, _NORM_EPS,
-        output.data_ptr(), output.stride(0), t_scr.data_ptr(), m_scr.data_ptr(),
-        ssm_state.data_ptr(), ssm_state.stride(0), ssm_state.stride(1), *seqs,
-        ck[0].data_ptr(), ck[1].data_ptr(), ck[1].stride(0), ck[1].stride(1), heads, 0, *qk8, stream)
-    _check(rc, "wyr_launch")
+    v = (x[:, nqk:].data_ptr(), x.stride(0))
+    out = (output.data_ptr(), output.stride(0))
+    states = (ssm_state.data_ptr(), ssm_state.stride(0), ssm_state.stride(1), *seqs,
+              ck[0].data_ptr(), ck[1].data_ptr(), ck[1].stride(0), ck[1].stride(1), heads)
+    if GDP_WY:
+        rc = _libwyf().wyf_launch(*qk8, *v, *gates, dim_k**-0.5, *out, *states, stream)
+        _check(rc, "wyf_launch")
+    else:
+        n_chunks = -(-output.shape[0] * n_house // wy._BT) + n_seq
+        t_scr = x.new_empty((n_chunks, heads, wy._BT, wy._BT))
+        m_scr = x.new_empty((n_chunks, heads, 32, wy._BT))
+        no_conv = (None, None, None, 0, None, None, None, 0, 0, 0)  # filters, states: the projection used them
+        rc = wy._libwyp().wyp_launch(
+            None, None, None, 0, *no_conv, *seqs, *gates, _NORM_EPS, None, None, None, 0,
+            t_scr.data_ptr(), m_scr.data_ptr(), heads, n_chunks, *qk8, stream)
+        _check(rc, "wyp_launch")
+        rc = wy._libwyr().wyr_launch(
+            None, 0, None, 0, None, None, *v, *no_conv, *gates, dim_k**-0.5, _NORM_EPS,
+            *out, t_scr.data_ptr(), m_scr.data_ptr(), *states, 0, *qk8, stream)
+        _check(rc, "wyr_launch")
     rc = _lib().tpf_conv_state(
         fused.tail.data_ptr(), conv_state.data_ptr(), *conv_state.stride(), *seqs, nqkv, stream)
     _check(rc, "tpf_conv_state")

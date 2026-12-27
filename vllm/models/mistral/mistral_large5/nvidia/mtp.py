@@ -77,8 +77,8 @@ _MTP_TWIN_MIN = int(__import__("os").environ.get("VLLM_ML5_MTP_TWIN_MIN_TOKENS",
 # round 11: VLLM_ML5_MTP_QPRUNE=1 (default; with the row pruning above) -> the drafter attention of a
 # pruned prefill step also scores and attends for the kept rows only: the K/V and indexer-K cache writes still cover
 # every row, but the indexer query, its top-k (fused fidx kernel over the gathered keys, the same per-row key ranges
-# as the full indexer) and the sparse attention run for each request's last row only. Steps with decode rows, several
-# indexer chunks or DCP take the full path.
+# as the full indexer) and the sparse attention run for each request's last row only. Steps with decode rows or DCP
+# take the full path.
 _MTP_QPRUNE = __import__("os").environ.get("VLLM_ML5_MTP_QPRUNE", "1") == "1"
 # round 11: VLLM_ML5_MTP_SHORTCUT_PRE=1 (default) -> the shortcut (routed) MoE input is the shortcut
 # norm of the pre-attention residual. vLLM's MTP layer (=0) aliases the residual that post_attention_layernorm's in-place
@@ -282,18 +282,16 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
             or getattr(impl, "dcp_world_size", 1) > 1
             or pf is None
             or imd.num_decodes != 0
-            or len(pf.chunks) != 1
+            or not pf.chunks
             or pf.shardq_gather_indices is not None
         ):
             return None
-        ch = pf.chunks[0]
-        if (
-            ch.skip_kv_gather
-            or ch.pcp_deinterleave_idx is not None
-            or ch.token_start != 0
+        if any(
+            ch.pcp_deinterleave_idx is not None
             or ch.local_cu_seq_lens is None
             or ch.local_total_seq_lens <= 0
             or ch.cu_seqlen_ks.dtype != torch.int32
+            for ch in pf.chunks
         ):
             return None
         lib = sai._fidx_lib()
@@ -336,33 +334,41 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
             ix.q_amax_floor,
             topk_buf,
         )
-        vals, scs = sai._gather_workspace_shapes(
-            ch.max_local_total_seq_lens, ix.head_dim, current_platform.fp8_dtype(), False
-        )
-        k_quant, k_scale = current_workspace_manager().get_simultaneous(vals, scs)
-        k_quant = k_quant[: ch.max_local_total_seq_lens]
-        k_scale = k_scale[: ch.max_local_total_seq_lens]
+        max_keys = max(ch.max_local_total_seq_lens for ch in pf.chunks)
+        vals, scs = sai._gather_workspace_shapes(max_keys, ix.head_dim, current_platform.fp8_dtype(), False)
+        k_quant_full, k_scale_full = current_workspace_manager().get_simultaneous(vals, scs)
         from vllm import _custom_ops as ops
 
-        ops.cp_gather_indexer_k_quant_cache(
-            ix.k_cache.kv_cache, k_quant, k_scale, ch.block_table, ch.local_cu_seq_lens
-        )
         topk = ix.topk_tokens
         topk_out = topk_buf[:n, :topk]
-        ks = ch.cu_seqlen_ks.index_select(0, rows).contiguous()
-        ke = ch.cu_seqlen_ke.index_select(0, rows).contiguous()
         q4 = q_fp8[:, :4].contiguous()
         w4 = wq[:, :4].contiguous()
-        ksc = k_scale.view(torch.float32).squeeze(-1).contiguous()
         st = torch.empty((n, lib.stw), dtype=torch.int32, device=dev)
         cand = torch.empty((n * lib.cap * 2,), dtype=torch.int32, device=dev)
-        err = lib.fidx_topk(
-            q4.data_ptr(), w4.data_ptr(), k_quant.data_ptr(), ksc.data_ptr(), ks.data_ptr(), ke.data_ptr(),
-            n, k_quant.shape[0], topk, topk_out.data_ptr(), topk_out.stride(0),
-            st.data_ptr(), cand.data_ptr(), torch.cuda.current_stream().cuda_stream,
-        )
-        if err:
-            raise RuntimeError(f"fidx_topk failed ({err})")
+        for i, ch in enumerate(pf.chunks):
+            k_quant = k_quant_full[: ch.max_local_total_seq_lens]
+            k_scale = k_scale_full[: ch.max_local_total_seq_lens]
+            if not ch.skip_kv_gather:
+                ops.cp_gather_indexer_k_quant_cache(
+                    ix.k_cache.kv_cache, k_quant, k_scale, ch.block_table, ch.local_cu_seq_lens
+                )
+            # every chunk scores all kept rows, those of other chunks against no keys
+            at = rows - ch.token_start
+            inside = (at >= 0) & (at < ch.token_end - ch.token_start)
+            at = at.clamp(0, ch.token_end - ch.token_start - 1)
+            ks = ch.cu_seqlen_ks.index_select(0, at) * inside.int()
+            ke = ch.cu_seqlen_ke.index_select(0, at) * inside.int()
+            ksc = k_scale.view(torch.float32).squeeze(-1).contiguous()
+            out_i = topk_out if i == 0 else torch.empty_like(topk_out, memory_format=torch.contiguous_format)
+            err = lib.fidx_topk(
+                q4.data_ptr(), w4.data_ptr(), k_quant.data_ptr(), ksc.data_ptr(), ks.data_ptr(), ke.data_ptr(),
+                n, k_quant.shape[0], topk, out_i.data_ptr(), out_i.stride(0),
+                st.data_ptr(), cand.data_ptr(), torch.cuda.current_stream().cuda_stream,
+            )
+            if err:
+                raise RuntimeError(f"fidx_topk failed ({err})")
+            if i:
+                topk_out.copy_(torch.where(inside[:, None], out_i, topk_out))
         # sparse attention: kept rows
         page_size = kv_cache.shape[2]
         kv_rows, stride_rows = flat_kv_row_view(kv_cache[:, 0], page_size)

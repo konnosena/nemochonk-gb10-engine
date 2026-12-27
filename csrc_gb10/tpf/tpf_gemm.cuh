@@ -2,11 +2,11 @@
 // SPDX-FileCopyrightText: Copyright 2026 NemoChonk GB10 contributors
 // Persistent GEMM loop of the fused prefill-trunk kernels: out-tile = 128 rows x 128 columns, operands NVFP4 (e2m1,
 // e4m3 scale / 16) or MXFP8 (e4m3, E8M0 / 32), FP32 accumulators in 8 warps of 64 x 32, then an epilogue functor that
-// works on the whole tile in SMEM (BF16) and writes what the next pass wants to read.
+// works on the whole tile in SMEM (BF16) and writes what the next pass wants to read. It runs on 2 warps of its own during
+// the next tile's k loop, so the MMAs only pause to put the tile down.
 //   * A / B stages (64 bytes of k per row and 16 bytes for scales, so the rows are 80 bytes apart and ldmatrix has no
-//     bank conflicts) are copied by 2 producer warps with cp.async into a ring of 4; completion and reuse of a stage
-//     are signalled by mbarriers, and the ring runs on into the next tile. The output tile takes the place of the ring's
-//     last stage during the epilogue.
+//     bank conflicts) are copied by 2 producer warps with cp.async into a ring of 3; completion and reuse of a stage
+//     are signalled by mbarriers, and the ring runs on into the next tile.
 //   * B (weights) lies in memory as its stages do in SMEM: [N / 128][stage][128 rows][64 bytes of k, their scales, 0].
 //     A's scales are copied for GS stages at once: fewer would fetch the same 32-byte sectors again.
 //   * one CTA per SM walks the tiles tile = blockIdx, blockIdx + grid, ... (TileOrder): A in chunks of rows that stay in
@@ -19,13 +19,13 @@ namespace tpf {
 
 constexpr int BM = 128, BN = 128;
 constexpr int NW = (BM / 64) * (BN / 32);
-constexpr int NWP = 2;  // producer warps
-constexpr int NTC = NW * 32, NTP = NWP * 32, NT = NTC + NTP;
+constexpr int NWP = 2, NWE = 2;  // producer and epilogue warps
+constexpr int NTC = NW * 32, NTP = NWP * 32, NTE = NWE * 32, NT = NTC + NTP + NTE;
 constexpr int SB = 64;                      // bytes of k per stage and row
 constexpr int LD = SB + 16;
 template <bool FP4>
 constexpr int GS = FP4 ? 2 : 4;            // stages per copy of A's scales (16 / 8 bytes per row)
-constexpr int NST = 4;
+constexpr int NST = 3;
 constexpr int E_LD = BN + 8;                // BF16 row stride of the output tile
 
 struct Operands {
@@ -49,13 +49,12 @@ struct TileOrder {
 constexpr int STAGE = (BM + BN) * LD;
 
 struct __align__(128) SmemGemm {
-  uint8_t st[(NST - 1) * STAGE];
-  __nv_bfloat16 e[BM][E_LD];  // the output tile; stage NST - 1 of the ring during the k loop
-  __nv_bfloat16 cw[BN][4];    // EpiGdp's conv filters
-  u64 full[NST], empty[NST], e_free;
+  uint8_t st[NST * STAGE];
+  __nv_bfloat16 e[BM][E_LD];  // the output tile
+  float ts[BM];               // its row factors (FP4)
+  u64 full[NST], empty[NST], e_full, e_free;
   __device__ __forceinline__ uint8_t* stage(int i) { return st + i * STAGE; }
 };
-static_assert(sizeof(__nv_bfloat16) * BM * E_LD >= STAGE, "the last stage lies in e");
 
 // A stage's place in its segment.
 struct Stage {
@@ -70,9 +69,10 @@ __device__ __forceinline__ Stage locate(const Operands& p, int c) {
 // This thread's share of stage c of the tile at (row0, n0). Four neighbouring lanes copy one row's 64 bytes, so an
 // instruction asks for whole sectors.
 template <bool FP4>
-__device__ __forceinline__ void load_stage(const Operands& p, uint8_t* st, int row0, int nrows, int n0, int c) {
+__device__ __forceinline__ void load_stage(const Operands& p, SmemGemm& sm, int i_st, int row0, int nrows, int n0, int c) {
   constexpr int SCB = FP4 ? 8 : 2;  // scale bytes per row and stage
   const int tid = threadIdx.x - NTC;
+  uint8_t* st = sm.stage(i_st);
   const Stage s = locate(p, c);
   const uint8_t* a = s.second ? p.a[1] : p.a[0];
 #pragma unroll
@@ -94,6 +94,13 @@ __device__ __forceinline__ void load_stage(const Operands& p, uint8_t* st, int r
   const uint8_t* b = (s.second ? p.b[1] : p.b[0]) + (static_cast<long long>(n0 / BN) * s.num + s.k) * (BN * LD);
 #pragma unroll
   for (int i = 0; i < BN * LD / 16 / NTP; ++i) cp16(st + BM * LD + 16 * (i * NTP + tid), b + 16 * (i * NTP + tid));
+  if (FP4 && c == p.KB / SB - 1) {
+#pragma unroll
+    for (int i = 0; i < BM / NTP; ++i) {
+      const int r = i * NTP + tid, R = row0 + r;
+      if (R >= 0 && R < nrows) cp4(&sm.ts[r], p.ts + R);
+    }
+  }
 }
 
 struct Frag {
@@ -152,10 +159,8 @@ __device__ __forceinline__ void mma_frag(float (&d)[4][4][4], const Frag& f) {
 }
 
 // Epi: static constexpr int HALO (rows of overlap at the tile's top); operator()(SmemGemm&, State&, int row0, int n0),
-// called by the NTC consumer threads after the tile (BF16, x row factor) is in sm.e; prefetch(SmemGemm&, int n0),
-// called by the producers after the previous epilogue. State lives as long as the thread.
+// called by the NTE epilogue threads when the tile (BF16, x row factor) is in sm.e. State lives as long as the thread.
 // With FP32, store(row, column, y0, y1) takes the accumulators of two columns instead and sm.e stays empty.
-// KB / SB must be a multiple of NST.
 template <bool FP4, class Epi>
 __device__ __forceinline__ void gemm_loop(SmemGemm& sm, const Operands& p, const TileOrder& order, int rows,
                                           const Epi& epi) {
@@ -168,30 +173,38 @@ __device__ __forceinline__ void gemm_loop(SmemGemm& sm, const Operands& p, const
       mbar_init(&sm.full[i], NTP);
       mbar_init(&sm.empty[i], NW);
     }
-    mbar_init(&sm.e_free, NTC);
+    mbar_init(&sm.e_full, NTC);
+    mbar_init(&sm.e_free, NTE);
     asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
   }
   __syncthreads();
+  if (warp >= NW + NWP) {
+    typename Epi::State es;
+    for (int tile = blockIdx.x, done = 0; tile < tiles; tile += gridDim.x, ++done) {
+      const int2 t = order(tile);
+      mbar_wait(&sm.e_full, done & 1);
+      epi(sm, es, t.x * STEP - Epi::HALO, t.y * BN);
+      mbar_arrive(&sm.e_free);
+    }
+    return;
+  }
   if (warp >= NW) {
-    int s = 0, done = 0;
-    for (int tile = blockIdx.x; tile < tiles; tile += gridDim.x, ++done) {
+    int s = 0;
+    for (int tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
       const int2 t = order(tile);
       const int n0 = t.y * BN, row0 = t.x * STEP - Epi::HALO;
       for (int c = 0; c < NS; ++c, ++s) {
         const int i = s % NST;
         if (s >= NST) mbar_wait(&sm.empty[i], (s / NST - 1) & 1);
-        if (c == NST - 1 && done > 0) mbar_wait(&sm.e_free, (done - 1) & 1);
-        if (c == NST - 1) epi.prefetch(sm, n0);
-        load_stage<FP4>(p, sm.stage(i), row0, rows, n0, c);
+        load_stage<FP4>(p, sm, i, row0, rows, n0, c);
         cp_arrive_noinc(&sm.full[i]);
       }
     }
     return;
   }
   const int mw = warp >> 2, nw = warp & 3, g = lane >> 2, q = lane & 3;
-  int s = 0;
-  typename Epi::State es;
-  for (int tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
+  int s = 0, done = 0;
+  for (int tile = blockIdx.x; tile < tiles; tile += gridDim.x, ++done) {
     const int2 t = order(tile);
     const int n0 = t.y * BN, row0 = t.x * STEP - Epi::HALO;
     float d[4][4][4];
@@ -214,14 +227,14 @@ __device__ __forceinline__ void gemm_loop(SmemGemm& sm, const Operands& p, const
       }
       mma_frag<FP4, 1>(d, f1);
     }
-    bar_sync(1, NTC);  // the last stage, in sm.e, is read
+    if (done > 0) mbar_wait(&sm.e_free, (done - 1) & 1);
 #pragma unroll
     for (int i = 0; i < 4; ++i)
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
         const int r = 64 * mw + 16 * i + 8 * h + g, R = row0 + r;
         float f = 1.f;
-        if (FP4) f = (R >= 0 && R < rows) ? __fmul_rn(__ldg(p.ts + R), p.gs) : 0.f;
+        if (FP4) f = (R >= 0 && R < rows) ? __fmul_rn(sm.ts[r], p.gs) : 0.f;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
           const float y0 = __fmul_rn(d[i][j][2 * h], f), y1 = __fmul_rn(d[i][j][2 * h + 1], f);
@@ -230,26 +243,24 @@ __device__ __forceinline__ void gemm_loop(SmemGemm& sm, const Operands& p, const
           else *reinterpret_cast<uint32_t*>(&sm.e[r][c]) = pack2(y0, y1);
         }
       }
-    bar_sync(1, NTC);
-    epi(sm, es, row0, n0);
-    mbar_arrive(&sm.e_free);
+    mbar_arrive(&sm.e_full);
   }
 }
 
-// one tile's work per thread in an epilogue: 8 columns x 8 consecutive rows
+// one tile's work per thread in an epilogue: 8 columns x NR consecutive rows
+constexpr int NR = BM * BN / 8 / NTE;
 struct Slice {
   int c0, r0;
 };
 __device__ __forceinline__ Slice slice() {
-  const int tid = threadIdx.x;
-  return {8 * (tid & 15), 8 * (tid >> 4)};
+  const int tid = threadIdx.x - NTC - NTP;
+  return {8 * (tid & 15), NR * (tid >> 4)};
 }
 
 struct EpiBase {
   struct State {};
   static constexpr int HALO = 0;
   static constexpr bool FP32 = false;
-  __device__ __forceinline__ void prefetch(SmemGemm&, int) const {}
 };
 
 struct EpiPlain : EpiBase {  // BF16 rows
@@ -260,10 +271,26 @@ struct EpiPlain : EpiBase {  // BF16 rows
     const Slice s = slice();
     if (n0 + s.c0 >= N) return;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < NR; ++i) {
       const int r = s.r0 + i, R = row0 + r;
       if (R >= rows) break;
       *reinterpret_cast<uint4*>(out + R * ldo + n0 + s.c0) = *reinterpret_cast<const uint4*>(&sm.e[r][s.c0]);
+    }
+  }
+};
+
+struct EpiS8 : EpiBase {  // INT8 rows in the first part of BF16 ones
+  __nv_bfloat16* out;
+  long long ldo;
+  int rows, N;
+  __device__ __forceinline__ void operator()(SmemGemm& sm, State&, int row0, int n0) const {
+    const Slice s = slice();
+#pragma unroll 1
+    for (int i = 0; i < NR; ++i) {
+      const int r = s.r0 + i, R = row0 + r;
+      float y[8];
+      unpack8(y, *reinterpret_cast<const uint4*>(&sm.e[r][s.c0]));
+      store_s8(reinterpret_cast<uint8_t*>(out + R * ldo), N, n0 + s.c0, y, R < rows);
     }
   }
 };
@@ -288,7 +315,7 @@ struct EpiRelu2Mx8 : EpiBase {  // clamped ReLU^2 (with the BF16 rounding points
   __device__ __forceinline__ void operator()(SmemGemm& sm, State&, int row0, int n0) const {
     const Slice s = slice();
 #pragma unroll 1
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < NR; ++i) {
       const int r = s.r0 + i, R = row0 + r;
       float y[8], am = 0.f;
 #pragma unroll
@@ -342,20 +369,11 @@ struct EpiGdp {
     int n = 0, bos = 0, eos = 0;
   };
 
-  __device__ __forceinline__ void prefetch(SmemGemm& sm, int n0) const {
-    if (n0 >= NQKV) return;
-#pragma unroll
-    for (int i = 0; i < BN / NTP; ++i) {
-      const int e = i * NTP + threadIdx.x - NTC;
-      cp8(sm.cw[e], w + static_cast<long long>(n0 + e) * sw);
-    }
-  }
-
   __device__ __forceinline__ void operator()(SmemGemm& sm, State& st, int row0, int n0) const {
     const Slice s = slice();
     if (n0 >= NQKV) {  // gate
 #pragma unroll
-      for (int i = 0; i < 8; ++i) {
+      for (int i = 0; i < NR; ++i) {
         const int r = s.r0 + i, R = row0 + r;
         if (r >= HALO && R < rows)
           *reinterpret_cast<uint4*>(out + R * ldo + n0 + s.c0) = *reinterpret_cast<const uint4*>(&sm.e[r][s.c0]);
@@ -369,11 +387,11 @@ struct EpiGdp {
     float cw[8][4];
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
-      const uint2 f = *reinterpret_cast<const uint2*>(sm.cw[s.c0 + e]);
+      const uint2 f = *reinterpret_cast<const uint2*>(w + static_cast<long long>(n0 + s.c0 + e) * sw);
       cw[e][0] = bf_lo(f.x); cw[e][1] = bf_hi(f.x); cw[e][2] = bf_lo(f.y); cw[e][3] = bf_hi(f.y);
     }
-#pragma unroll 2
-    for (int i = 0; i < 8; ++i) {
+#pragma unroll 4
+    for (int i = 0; i < NR; ++i) {
       const int r = s.r0 + i, R = row0 + r;
 #pragma unroll
       for (int t = 0; t < 3; ++t)

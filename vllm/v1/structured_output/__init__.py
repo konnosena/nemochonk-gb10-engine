@@ -361,10 +361,17 @@ class StructuredOutputManager:
             return None
 
         # Covers both speculative decoding and diffusion LLMs (canvas_length).
-        # Must match the worker's mask stride (decode_query_len).
+        # The CPU worker expects this stride (decode_query_len).
         max_num_spec_tokens = self.vllm_config.num_spec_tokens_for_verification
         is_diffusion = self.vllm_config.model_config.is_diffusion
         mask_stride = max_num_spec_tokens + (0 if is_diffusion else 1)
+        speculative_config = self.vllm_config.speculative_config
+        if speculative_config is not None and speculative_config.copy_min_match:
+            # Few steps verify as many drafts as a copy may have.
+            mask_stride = 1 + max(
+                len(scheduled_spec_decode_tokens.get(req_id, ()))
+                for req_id in structured_output_request_ids
+            )
 
         if self._grammar_bitmask is None:
             max_batch_size = self.vllm_config.scheduler_config.max_num_seqs

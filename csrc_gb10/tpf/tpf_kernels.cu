@@ -34,7 +34,12 @@ __global__ void tpf_conv_state_kernel(const __nv_bfloat16* tail, __nv_bfloat16* 
   }
 }
 
-constexpr int A_CHUNK = 8 << 20;  // bytes of the input per chunk of TileOrder; 4 .. 12 MB take the same time
+// Rows of tiles per chunk of TileOrder. Weights that stay in L2 are best read by few SMs at a time (3 .. 6 rows of tiles
+// take the same time); for larger ones the chunk of the input stays there, 8 MB of it.
+int chunk_tiles(int step, int row_bytes, long long weight_bytes) {
+  constexpr int MB = 1 << 20;
+  return weight_bytes <= 8 * MB ? 5 : max(1, 8 * MB / (step * row_bytes));
+}
 
 int num_sms() {
   int dev = 0, n = 0;
@@ -54,10 +59,11 @@ int launch(const Operands& p, int rows, int N, const Epi& epi, void* stream) {
     sms = num_sms();
     attr = true;
   }
-  if (p.kb0 % (SB * GS<FP4>) != 0 || p.KB % (SB * NST) != 0 || N % 8 != 0) return 1;
+  if (p.kb0 % (SB * GS<FP4>) != 0 || p.KB % SB != 0 || N % 8 != 0) return 1;
   constexpr int STEP = BM - Epi::HALO;
   const int row_bytes = p.KB + p.KB / (FP4 ? 8 : 32);
-  const TileOrder order{(rows + STEP - 1) / STEP, (N + BN - 1) / BN, max(1, A_CHUNK / (STEP * row_bytes))};
+  const TileOrder order{(rows + STEP - 1) / STEP, (N + BN - 1) / BN,
+                        chunk_tiles(STEP, row_bytes, static_cast<long long>(p.KB / SB) * LD * N)};
   const int tiles = order.NM * order.NN;
   if (tiles <= 0) return 0;
   k<<<min(tiles, sms), NT, smem, static_cast<cudaStream_t>(stream)>>>(p, order, rows, epi);
@@ -90,13 +96,18 @@ extern "C" {
 
 int tpf_smem() { return static_cast<int>(sizeof(SmemGemm)); }
 
-// out: BF16, or FP32 with fp32_out; N may be less than the weight tiles have. ts / gs: FP4 row factors and 1 / global
+// out: 0 BF16, 1 FP32, 2 INT8 rows (N a multiple of 128); N may be less than the weight tiles have. ts / gs: FP4 row factors and 1 / global
 // scale; a1 .. kb1: a second GEMM of the same N whose result is added (kb1 0: none)
 int tpf_gemm_plain(int fp4, const void* a0, const void* as0, const void* b0, int kb0, const void* ts, float gs, int rows,
                    int N, const void* a1, const void* as1, const void* b1, int kb1,
-                   void* out, long long ldo, int fp32_out, void* stream) {
+                   void* out, long long ldo, int format, void* stream) {
   const Operands p = operands({a0, as0, b0, kb0}, {a1, as1, b1, kb1}, ts, gs);
-  if (fp32_out) {
+  if (format == 2) {
+    const EpiS8 e{{}, static_cast<__nv_bfloat16*>(out), ldo, rows, N};
+    if (N % BN != 0) return 1;
+    return fp4 ? launch<true>(p, rows, N, e, stream) : launch<false>(p, rows, N, e, stream);
+  }
+  if (format == 1) {
     const EpiFp32 e{{}, static_cast<float*>(out), ldo, rows, N};
     return fp4 ? launch<true>(p, rows, N, e, stream) : launch<false>(p, rows, N, e, stream);
   }
@@ -147,32 +158,9 @@ int tpf_conv_state(const void* tail, void* cs, long long cs_row, long long cs_di
   return cudaGetLastError() == cudaSuccess ? 0 : 4;
 }
 
-// The wide-residual pass (tpf_wide.cuh). u0 .. forget0: the deferred write (write 3); reads: weight, normed, its row
-// stride, q, scales, token scales; r*_mode 0 / 2 / 3.
-int tpf_wide(const void* st, long long st_bytes, const void* u0, long long ld0, const void* wl0, const void* rl0,
-             float forget0, const void* u, long long ld, const void* ux, long long ldx, const void* wl, const void* rl,
-             float forget, void* out, const void* read1, const void* w1, void* n1, long long ldn1, void* q1, void* s1,
-             void* t1, float eps1, int mode1, int store1, const void* read2, const void* w2, void* n2, long long ldn2,
-             void* q2, void* s2, void* t2, float eps2, int mode2, int store2, int rows, int write, int s8_in, int s8_out,
-             void* stream) {
-  using bf = __nv_bfloat16;
-  WidePrm p;
-  p.st = static_cast<const uint8_t*>(st); p.st_bytes = st_bytes;
-  p.u0 = static_cast<const bf*>(u0); p.ld0 = ld0;
-  p.u = static_cast<const bf*>(u); p.ld = ld;
-  p.ux = static_cast<const bf*>(ux); p.ldx = ldx;
-  p.out = static_cast<bf*>(out);
-  p.wl0 = static_cast<const float*>(wl0); p.rl0 = static_cast<const float*>(rl0);
-  p.wl = static_cast<const float*>(wl); p.rl = static_cast<const float*>(rl);
-  p.forget0 = forget0; p.forget = forget;
-  p.read_logit[0] = static_cast<const float*>(read1); p.read_logit[1] = static_cast<const float*>(read2);
-  p.r[0] = {static_cast<const bf*>(w1), static_cast<bf*>(n1), ldn1, static_cast<uint8_t*>(q1), static_cast<uint8_t*>(s1),
-            static_cast<float*>(t1), eps1, mode1, store1};
-  p.r[1] = {static_cast<const bf*>(w2), static_cast<bf*>(n2), ldn2, static_cast<uint8_t*>(q2), static_cast<uint8_t*>(s2),
-            static_cast<float*>(t2), eps2, mode2, store2};
-  p.rows = rows;
-  if (rows <= 0) return 0;
-  return launch_wide(p, write, read2 != nullptr, s8_in, s8_out, static_cast<cudaStream_t>(stream));
+// The wide-residual pass; the descriptors of tpf_wide.cuh come from ctypes. in: 0 BF16, 1 INT8 streams, 2 their premix.
+int tpf_wide(const WidePrm* p, int write, int read2, int in, int s8_out, void* stream) {
+  return p->rows <= 0 ? 0 : launch_wide(*p, write, read2, in, s8_out, static_cast<cudaStream_t>(stream));
 }
 
 }  // extern "C"

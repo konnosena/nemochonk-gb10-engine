@@ -318,8 +318,15 @@ struct Args {
   float h_top, h_top6;    // clamp^2 in h units, and a sixth of it
   uint32_t zero;          // 0, see cp_addr
   int keep_h;             // h scratch: L2 evict_last
+  int packed;             // format of s2
   int pf1, pf2;           // L2 prefetch distance in chunks (phase 1: the expert's first block only)
 };
+
+// Packed W2 scales: two bytes hold the low 4 bits of the scale bytes of columns j, j + 1 (low nibbles) and
+// j + 384, j + 385 (high nibbles); every scale byte is 0x70 | nibble. Returns the four bytes in that order.
+__device__ __forceinline__ uint32_t unpack_s2(uint32_t v) {
+  return (v & 0x0F0Fu) | ((v & 0xF0F0u) << 12) | 0x70707070u;
+}
 
 template <int RED, int XT>
 __global__ void __launch_bounds__(NT, 1) fpf7_kernel(const __grid_constant__ Args a) {
@@ -511,7 +518,8 @@ __global__ void __launch_bounds__(NT, 1) fpf7_kernel(const __grid_constant__ Arg
     mbar_wait(&ms.p1done, 0);
     const int hk = warp & 1, ch = (warp >> 1) & 1, row = 32 * hk + lane;
     const uint8_t* w2e = a.w2 + static_cast<size_t>(e) * (static_cast<size_t>(I) * 384);
-    const uint8_t* s2e = a.s2 + static_cast<size_t>(e) * (128 * 768);
+    const int s2_row = a.packed ? 384 : 768;
+    const uint8_t* s2e = a.s2 + static_cast<size_t>(e) * (128 * s2_row);
     auto alive = [&](int c) -> bool { return (ms.live[c][hk] >> lane) & 1u; };
     auto src = [&](int u) {
       return w2e + static_cast<size_t>(64 * (u % NCH) + row) * 384 + CB * (u / NCH) + 16 * NCH2 * ch;
@@ -529,10 +537,10 @@ __global__ void __launch_bounds__(NT, 1) fpf7_kernel(const __grid_constant__ Arg
         for (int j = 0; j < NCH2; ++j) cp16(d + 16 * j, w + 16 * j);
       }
       // scales of k32 group hk: 16 NCH2 bytes of the low-nibble columns, then of the high ones
-      if (lane < 2 * NCH2) {
+      if (lane < (a.packed ? NCH2 : 2 * NCH2)) {
         const int hi = lane >= NCH2 ? 1 : 0;
         cp16(cp_addr(dst + 64 * LD2 + CB * (2 * hk + hi) + 16 * (NCH2 * ch + lane - hi * NCH2), a.zero),
-             s2e + (2 * c + hk) * 768 + CB * ps + 16 * NCH2 * ch + 384 * hi + 16 * (lane - hi * NCH2));
+             s2e + (2 * c + hk) * s2_row + CB * ps + 16 * NCH2 * ch + 384 * hi + 16 * (lane - hi * NCH2));
       }
       cp16(cp_addr(dst + PH + 32 * (32 * ch + lane) + 16 * hk, a.zero), hm.code[c][hk][32 * ch + lane], ph);
       if (warp == NMW && lane < BM / 4)
@@ -577,8 +585,10 @@ __global__ void __launch_bounds__(NT, 1) fpf7_kernel(const __grid_constant__ Arg
       }
       // bytes: lo col, lo col + 1, hi col, hi col + 1 of k32 group 0 / 1
       const uint16_t* sp = reinterpret_cast<const uint16_t*>(piece + 64 * LD2 + 16 * warp + 2 * g);
-      const uint32_t w0 = mx2nv(sp[0] | (static_cast<uint32_t>(sp[CB / 2]) << 16), off2);
-      const uint32_t w1 = mx2nv(sp[CB] | (static_cast<uint32_t>(sp[CB + CB / 2]) << 16), off2);
+      auto s2 = [&](const uint16_t* v) {
+        return a.packed ? unpack_s2(v[0]) : v[0] | (static_cast<uint32_t>(v[CB / 2]) << 16);
+      };
+      const uint32_t w0 = mx2nv(s2(sp), off2), w1 = mx2nv(s2(sp + CB), off2);
       const uint32_t sf[4] = {prmt(w0, w1, 0x4400u), prmt(w0, w1, 0x5511u), prmt(w0, w1, 0x6622u),
                               prmt(w0, w1, 0x7733u)};
 #pragma unroll
@@ -667,7 +677,7 @@ int fpf7_xprep(const void* x, int ldx, int M, int terms, void* xq, void* xs, voi
 // smax1 / smax2: largest E8M0 byte of the layer's W1 / W2 scales (<= 127). nblocks: size of expert_ids.
 int fpf7_launch(int variant, const void* xq, const void* xs, const void* rs, int topk, const void* sorted_ids,
                 const void* expert_ids, const void* ntp, const void* W1, const void* S1, const void* W2,
-                const void* S2, int smax1, int smax2, const void* topk_weights, void* out,
+                const void* S2, int packed, int smax1, int smax2, const void* topk_weights, void* out,
                 int ldo, int S, float clamp, int nblocks, int pf1, int pf2, void* scratch, int nslots, void* stream) {
   if (nblocks <= 0) return 0;
   if (ldo % 4 != 0 || smax1 > 127 || smax2 > 127 || smax1 < 16 || smax2 < 16) return 1;
@@ -682,6 +692,7 @@ int fpf7_launch(int variant, const void* xq, const void* xs, const void* rs, int
   a.s1 = static_cast<const uint8_t*>(S1);
   a.w2 = static_cast<const uint8_t*>(W2);
   a.s2 = static_cast<const uint8_t*>(S2);
+  a.packed = packed;
   a.tw = static_cast<const float*>(topk_weights);
   a.out = static_cast<__nv_bfloat16*>(out);
   a.lock = static_cast<int*>(scratch);

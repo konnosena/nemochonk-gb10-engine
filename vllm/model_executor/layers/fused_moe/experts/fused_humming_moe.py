@@ -827,7 +827,15 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         activation: MoEActivation,
     ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
-        return self._workspace_shapes(M, topk, activation)
+        (n1,), (n2,), output_shape = self._workspace_shapes(M, topk, activation)
+        if self._fused_ws_small(M, activation):
+            # The largest step sizes the workspace for all others, but those of up to
+            # MAX_TOKENS tokens do not take the fused path and need more per token.
+            from vllm.models.mistral.mistral_large5.nvidia.sparse_w2 import MAX_TOKENS
+
+            (m1,), (m2,), _ = self._workspace_shapes(MAX_TOKENS, topk, activation)
+            n2 = max(n2, m1 + m2 - n1)
+        return (n1,), (n2,), output_shape
 
     def prepare_buffers(
         self,

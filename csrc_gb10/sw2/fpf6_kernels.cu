@@ -254,6 +254,12 @@ __device__ __forceinline__ uint32_t quant_h4(const float (&v)[4][2], float amax,
   }
 }
 
+// Packed W2 scales: two bytes hold the low 4 bits of the scale bytes of columns j, j + 1 (low nibbles) and
+// j + 384, j + 385 (high nibbles); every scale byte is 0x70 | nibble. Returns the four bytes in that order.
+__device__ __forceinline__ uint32_t unpack_s2(uint32_t v) {
+  return (v & 0x0F0Fu) | ((v & 0xF0F0u) << 12) | 0x70707070u;
+}
+
 template <bool H4, int HSC, bool CPA>
 __global__ void __launch_bounds__(NT, 1)
     fpf6_kernel(const __nv_bfloat16* __restrict__ x, int ldx, int topk, const int* __restrict__ sorted_ids,
@@ -262,7 +268,7 @@ __global__ void __launch_bounds__(NT, 1)
                 const __grid_constant__ CUtensorMap tw2, const __grid_constant__ CUtensorMap ts2,
                 __nv_bfloat16* __restrict__ out, int ldo, int S, float clamp, float inv_clamp, int pf,
                 const uint8_t* __restrict__ gw1, const uint8_t* __restrict__ gs1, const uint8_t* __restrict__ gw2,
-                const uint8_t* __restrict__ gs2) {
+                const uint8_t* __restrict__ gs2, int packed) {
   extern __shared__ __align__(128) uint8_t smem_buf[];
   Smem& sm = *reinterpret_cast<Smem*>(smem_buf);
   const int blk = blockIdx.x;
@@ -289,7 +295,7 @@ __global__ void __launch_bounds__(NT, 1)
     const uint8_t* w1e = gw1 + static_cast<size_t>(e) * (48 * 32768);
     const uint8_t* s1e = gs1 + static_cast<size_t>(e) * (24 * 4096);
     const uint8_t* w2e = gw2 + static_cast<size_t>(e) * (static_cast<size_t>(I) * 384);
-    const uint8_t* s2e = gs2 + static_cast<size_t>(e) * (128 * 2 * 384);
+    const uint8_t* s2e = gs2 + static_cast<size_t>(e) * (packed ? 128 * 384 : 128 * 2 * 384);
     for (int c = 0; c < NCH; ++c) {
       const uint32_t par = (c & 1) ^ 1;
 #pragma unroll 1
@@ -316,9 +322,9 @@ __global__ void __launch_bounds__(NT, 1)
             const int t = 32 * j + lane, r = t / 6, sg = t - 6 * r;
             cp16(dst + 96 * r + 16 * sg, w + r * 384 + 16 * sg);
           }
-          if (lane < 24) {
+          if (lane < (packed ? 12 : 24)) {
             const int rr = lane / 6, sg = lane - 6 * rr;
-            cp16(dst + W2P + 96 * rr + 16 * sg, s2e + (4 * c + rr) * 384 + 96 * p + 16 * sg);
+            cp16(dst + W2P + 96 * rr + 16 * sg, s2e + ((packed ? 2 : 4) * c + rr) * 384 + 96 * p + 16 * sg);
           }
         }
         cp_arrive_noinc(fb);
@@ -355,7 +361,7 @@ __global__ void __launch_bounds__(NT, 1)
           mbar_arrive(fb);
           if (idx < 0) {
 #else
-          mbar_expect_tx(fb, PIECE_TX);
+          mbar_expect_tx(fb, packed && idx >= 4 ? PIECE_TX - 192 : PIECE_TX);
           if (idx < 4) {
 #endif
             tma3(dst, &tw1, 128 * c, 12 * idx, e, fb);        // [12 slices][512 B]
@@ -363,7 +369,7 @@ __global__ void __launch_bounds__(NT, 1)
           } else if (FPF6_LOAD_W2) {
             const int p = idx - 4;
             tma2(dst, &tw2, 96 * p, e * I + 64 * c, fb);      // [64 rows][96 B]
-            tma3(dst + W2P, &ts2, 96 * p, 0, e * (I / 32) + 2 * c, fb);  // [2 groups][lo, hi][96 B]
+            tma3(dst + W2P, &ts2, 96 * p, 0, e * (I / 32) + 2 * c, fb);  // [2 groups][lo, hi][96 B], packed [2 groups][96 B]
           }
           // L2 prefetch of the same piece pf chunks ahead (DRAM misses become L2 hits for the ring loads)
           if (pf_lead && c + pf < NCH) {
@@ -574,11 +580,17 @@ __global__ void __launch_bounds__(NT, 1)
             boh[G] = ((po >> 4) & 0x0F0F0F0Fu) | (qo & 0xF0F0F0F0u);
           }
           const int cb = 16 * ccl + 2 * g;
-          const uint32_t wl0 = *reinterpret_cast<const uint16_t*>(s2p + cb);
-          const uint32_t wl1 = *reinterpret_cast<const uint16_t*>(s2p + 192 + cb);
-          const uint32_t wh0 = *reinterpret_cast<const uint16_t*>(s2p + 96 + cb);
-          const uint32_t wh1 = *reinterpret_cast<const uint16_t*>(s2p + 192 + 96 + cb);
-          const uint32_t sfl = prmt(wl0, wl1, 0x5140u), sfh = prmt(wh0, wh1, 0x5140u);
+          uint32_t s0, s1;  // bytes: lo col, lo col + 1, hi col, hi col + 1 of k32 group 0 / 1
+          if (packed) {
+            s0 = unpack_s2(*reinterpret_cast<const uint16_t*>(s2p + cb));
+            s1 = unpack_s2(*reinterpret_cast<const uint16_t*>(s2p + 96 + cb));
+          } else {
+            s0 = *reinterpret_cast<const uint16_t*>(s2p + cb) |
+                 (static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(s2p + 96 + cb)) << 16);
+            s1 = *reinterpret_cast<const uint16_t*>(s2p + 192 + cb) |
+                 (static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(s2p + 192 + 96 + cb)) << 16);
+          }
+          const uint32_t sfl = prmt(s0, s1, 0x5140u), sfh = prmt(s0, s1, 0x7362u);
 #pragma unroll
           for (int mm = 0; mm < 2; ++mm) {
             mma_mx4<0, 0>(acc[mm][k3][0], af[mm], bel[0], bel[1], sfa[mm], sfl);  // col 16cc + 2g
@@ -602,8 +614,10 @@ __global__ void __launch_bounds__(NT, 1)
             const uint32_t ta = prmt(r[0], r[1], 0x6420u), tb = prmt(r[0], r[1], 0x7531u);
             const uint32_t tc = prmt(r[2], r[3], 0x6420u), td = prmt(r[2], r[3], 0x7531u);
             const int cb = 16 * ccl + 2 * g;
-            const uint32_t sfb = static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(s2p + G * 192 + cb)) |
-                                 (static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(s2p + G * 192 + 96 + cb)) << 16);
+            const uint32_t sfb =
+                packed ? unpack_s2(*reinterpret_cast<const uint16_t*>(s2p + G * 96 + cb))
+                       : *reinterpret_cast<const uint16_t*>(s2p + G * 192 + cb) |
+                             (static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(s2p + G * 192 + 96 + cb)) << 16);
 #pragma unroll
             for (int mm = 0; mm < 2; ++mm) {
               if (G == 0) {
@@ -672,9 +686,9 @@ PFN_cuTensorMapEncodeTiled_v12000 encode_fn() {
 }
 
 // tensor maps per (W1, S1, W2, S2, E), built once per layer
-const Maps* get_maps(const void* W1, const void* S1, const void* W2, const void* S2, int E) {
-  static std::map<std::tuple<const void*, const void*, const void*, const void*, int>, Maps> cache;
-  const auto key = std::make_tuple(W1, S1, W2, S2, E);
+const Maps* get_maps(const void* W1, const void* S1, const void* W2, const void* S2, int packed, int E) {
+  static std::map<std::tuple<const void*, const void*, const void*, const void*, int, int>, Maps> cache;
+  const auto key = std::make_tuple(W1, S1, W2, S2, packed, E);
   auto it = cache.find(key);
   if (it != cache.end()) return &it->second;
   auto enc = encode_fn();
@@ -706,10 +720,11 @@ const Maps* get_maps(const void* W1, const void* S1, const void* W2, const void*
               CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
               CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
   }
-  {  // S2 uint8 [E * 128 groups][2 halves][384]
-    const cuuint64_t dim[3] = {384, 2, static_cast<cuuint64_t>(E) * 128};
-    const cuuint64_t str[2] = {384, 768};
-    const cuuint32_t box[3] = {96, 2, 2};
+  {  // S2 uint8 [E * 128 groups][2 halves][384], packed [E * 128 groups][1][384]
+    const cuuint32_t halves = packed ? 1 : 2;
+    const cuuint64_t dim[3] = {384, halves, static_cast<cuuint64_t>(E) * 128};
+    const cuuint64_t str[2] = {384, 384 * halves};
+    const cuuint32_t box[3] = {96, halves, 2};
     ok &= enc(&m.s2, CU_TENSOR_MAP_DATA_TYPE_UINT8, 3, const_cast<void*>(S2), dim, str, box, es,
               CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
               CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
@@ -721,7 +736,7 @@ const Maps* get_maps(const void* W1, const void* S1, const void* W2, const void*
 template <bool H4, int HSC, bool CPA>
 int launch_t(const void* x, int ldx, int topk, const void* sid, const void* eid, const void* ntp, const Maps* mp,
              void* out, int ldo, int S, float clamp, int nblocks, int pf, cudaStream_t st, const void* W1,
-             const void* S1, const void* W2, const void* S2) {
+             const void* S1, const void* W2, const void* S2, int packed) {
   static bool attr = false;
   const int smem = static_cast<int>(sizeof(Smem));
   if (!attr) {
@@ -733,7 +748,7 @@ int launch_t(const void* x, int ldx, int topk, const void* sid, const void* eid,
       static_cast<const __nv_bfloat16*>(x), ldx, topk, static_cast<const int*>(sid), static_cast<const int*>(eid),
       static_cast<const int*>(ntp), mp->w1, mp->s1, mp->w2, mp->s2, static_cast<__nv_bfloat16*>(out), ldo, S,
       clamp, 1.f / clamp, pf, static_cast<const uint8_t*>(W1), static_cast<const uint8_t*>(S1),
-      static_cast<const uint8_t*>(W2), static_cast<const uint8_t*>(S2));
+      static_cast<const uint8_t*>(W2), static_cast<const uint8_t*>(S2), packed);
   return cudaGetLastError() == cudaSuccess ? 0 : 4;
 }
 
@@ -749,20 +764,20 @@ int fpf6_smem() { return static_cast<int>(sizeof(Smem)); }
 // variant >> 8 & 0xff: L2 prefetch distance in chunks (0 = off), issued by each expert's first block only
 // variant >> 16 & 1: CPA (cp.async producer warps instead of the TMA producer)
 int fpf6_launch(int variant, const void* x, int ldx, int topk, const void* sorted_ids, const void* expert_ids,
-                const void* ntp, const void* W1, const void* S1, const void* W2, const void* S2, int E, void* out,
+                const void* ntp, const void* W1, const void* S1, const void* W2, const void* S2, int packed, int E, void* out,
                 int ldo, int S, float clamp, int nblocks, void* stream) {
   if (nblocks <= 0) return 0;
   if (ldx % 8 != 0 || ldo % 4 != 0) return 1;
-  const Maps* mp = get_maps(W1, S1, W2, S2, E);
+  const Maps* mp = get_maps(W1, S1, W2, S2, packed, E);
   if (mp == nullptr) return 5;
   cudaStream_t st = static_cast<cudaStream_t>(stream);
   const int pf = (variant >> 8) & 0xff;
 #define FPF6_CASES(CPA_)                                                                                              \
   switch (variant & 0xff) {                                                                                           \
-    case 0: return launch_t<false, 0, CPA_>(x, ldx, topk, sorted_ids, expert_ids, ntp, mp, out, ldo, S, clamp, nblocks, pf, st, W1, S1, W2, S2); \
-    case 1: return launch_t<true, 0, CPA_>(x, ldx, topk, sorted_ids, expert_ids, ntp, mp, out, ldo, S, clamp, nblocks, pf, st, W1, S1, W2, S2);  \
-    case 2: return launch_t<true, 1, CPA_>(x, ldx, topk, sorted_ids, expert_ids, ntp, mp, out, ldo, S, clamp, nblocks, pf, st, W1, S1, W2, S2);  \
-    case 3: return launch_t<true, 2, CPA_>(x, ldx, topk, sorted_ids, expert_ids, ntp, mp, out, ldo, S, clamp, nblocks, pf, st, W1, S1, W2, S2);  \
+    case 0: return launch_t<false, 0, CPA_>(x, ldx, topk, sorted_ids, expert_ids, ntp, mp, out, ldo, S, clamp, nblocks, pf, st, W1, S1, W2, S2, packed); \
+    case 1: return launch_t<true, 0, CPA_>(x, ldx, topk, sorted_ids, expert_ids, ntp, mp, out, ldo, S, clamp, nblocks, pf, st, W1, S1, W2, S2, packed);  \
+    case 2: return launch_t<true, 1, CPA_>(x, ldx, topk, sorted_ids, expert_ids, ntp, mp, out, ldo, S, clamp, nblocks, pf, st, W1, S1, W2, S2, packed);  \
+    case 3: return launch_t<true, 2, CPA_>(x, ldx, topk, sorted_ids, expert_ids, ntp, mp, out, ldo, S, clamp, nblocks, pf, st, W1, S1, W2, S2, packed);  \
     default: return 2;                                                                                                \
   }
   if ((variant >> 16) & 1) {

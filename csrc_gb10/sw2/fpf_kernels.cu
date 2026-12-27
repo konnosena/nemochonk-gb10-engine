@@ -201,12 +201,18 @@ __device__ __forceinline__ float relu2_bf16f(float gu_f32, float clamp, float in
     mma_mx4<2, BIDA>(dd[(J) & 1][1], af, prmt(v0a, v1a, 0x7531u), prmt(v0b, v1b, 0x7531u), SFA, sfb);    \
   }
 
+// Packed W2 scales: two bytes hold the low 4 bits of the scale bytes of columns j, j + 1 (low nibbles) and
+// j + 384, j + 385 (high nibbles); every scale byte is 0x70 | nibble. Returns the four bytes in that order.
+__device__ __forceinline__ uint32_t unpack_s2(uint32_t v) {
+  return (v & 0x0F0Fu) | ((v & 0xF0F0u) << 12) | 0x70707070u;
+}
+
 __global__ void __launch_bounds__(NT, 1)
     fpf_kernel(const __nv_bfloat16* __restrict__ x, int ldx, int topk, const int* __restrict__ sorted_ids,
                const int* __restrict__ expert_ids, const int* __restrict__ ntp, const uint32_t* __restrict__ W1,
                const uint8_t* __restrict__ S1, const uint8_t* __restrict__ W2, const uint8_t* __restrict__ S2,
                __nv_bfloat16* __restrict__ out, int ldo, int S, float clamp, float inv_clamp,
-               __nv_bfloat16* __restrict__ gu_dbg) {
+               __nv_bfloat16* __restrict__ gu_dbg, int packed) {
   extern __shared__ __align__(128) uint8_t smem_buf[];
   Smem& sm = *reinterpret_cast<Smem*>(smem_buf);
   const int blk = blockIdx.x;
@@ -220,7 +226,7 @@ __global__ void __launch_bounds__(NT, 1)
   const uint32_t* W1e = W1 + static_cast<size_t>(e) * (I * H / 8);
   const uint8_t* S1e = S1 + static_cast<size_t>(e) * (H / 32) * I;
   const uint8_t* W2e = W2 + static_cast<size_t>(e) * I * W2_ROW;
-  const uint8_t* S2e = S2 + static_cast<size_t>(e) * (I / 32) * H;
+  const uint8_t* S2e = S2 + static_cast<size_t>(e) * (I / 32) * (packed ? W2_ROW : H);
 
   // per-thread copy offsets (chunk independent): W1 3 x 8 B, W2 up to 2 x 16 B
   uint32_t w1_src[3], w1_dst[3], w2_src[2], w2_dst[2];
@@ -261,8 +267,9 @@ __global__ void __launch_bounds__(NT, 1)
     uint8_t* w2d = smem_buf + (c & 1) * sizeof(sm.w2t[0]);
     cp_async16(w2d + w2_dst[0], w2s + w2_src[0]);
     if (w2_second) cp_async16(w2d + w2_dst[1], w2s + w2_src[1]);
-    if (tid >= 128 && tid < 128 + H / 16)
-      cp_async16(&sm.s2t[c & 1][(tid - 128) * 16], S2e + static_cast<size_t>(c) * H + (tid - 128) * 16);
+    const int s2_row = packed ? W2_ROW : H;
+    if (tid >= 128 && tid < 128 + s2_row / 16)
+      cp_async16(&sm.s2t[c & 1][(tid - 128) * 16], S2e + static_cast<size_t>(c) * s2_row + (tid - 128) * 16);
   };
 
   load_w1(0);
@@ -363,8 +370,10 @@ __global__ void __launch_bounds__(NT, 1)
       ldsm_x4_t(r0, r1, r2, r3, &w2[lane][(cc ^ (lane & 7)) * 16]);
       const uint32_t ta = prmt(r0, r1, 0x6420u), tb = prmt(r0, r1, 0x7531u);
       const uint32_t tc = prmt(r2, r3, 0x6420u), td = prmt(r2, r3, 0x7531u);
-      const uint32_t sfb = static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(&sm.s2t[p & 1][16 * cc + 2 * g])) |
-                           (static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(&sm.s2t[p & 1][W2_ROW + 16 * cc + 2 * g])) << 16);
+      const uint8_t* s2 = &sm.s2t[p & 1][16 * cc + 2 * g];
+      uint32_t sfb = *reinterpret_cast<const uint16_t*>(s2);
+      if (packed) sfb = unpack_s2(sfb);
+      else sfb |= static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(s2 + W2_ROW)) << 16;
       mma_mx<0>(acc[k3][0], af, E2_LO(ta), E2_LO(tc), sfa, sfb);  // col 16cc + 2g
       mma_mx<1>(acc[k3][1], af, E2_LO(tb), E2_LO(td), sfa, sfb);  // col 16cc + 2g + 1
       mma_mx<2>(acc[k3][2], af, E2_HI(ta), E2_HI(tc), sfa, sfb);  // col 384 + 16cc + 2g
@@ -500,7 +509,7 @@ int fpf_version() { return 1; }
 int fpf_bm() { return BM; }
 
 int fpf_launch(const void* x, int ldx, int topk, const void* sorted_ids, const void* expert_ids, const void* ntp,
-               const void* W1, const void* S1, const void* W2, const void* S2, void* out, int ldo, int S,
+               const void* W1, const void* S1, const void* W2, const void* S2, int packed, void* out, int ldo, int S,
                float clamp, int nblocks, void* gu_dbg, void* stream) {
   if (nblocks <= 0) return 0;
   if (ldx % 8 != 0 || ldo % 4 != 0) return 1;
@@ -515,7 +524,7 @@ int fpf_launch(const void* x, int ldx, int topk, const void* sorted_ids, const v
       static_cast<const __nv_bfloat16*>(x), ldx, topk, static_cast<const int*>(sorted_ids),
       static_cast<const int*>(expert_ids), static_cast<const int*>(ntp), static_cast<const uint32_t*>(W1),
       static_cast<const uint8_t*>(S1), static_cast<const uint8_t*>(W2), static_cast<const uint8_t*>(S2),
-      static_cast<__nv_bfloat16*>(out), ldo, S, clamp, 1.f / clamp, static_cast<__nv_bfloat16*>(gu_dbg));
+      static_cast<__nv_bfloat16*>(out), ldo, S, clamp, 1.f / clamp, static_cast<__nv_bfloat16*>(gu_dbg), packed);
   return cudaGetLastError() == cudaSuccess ? 0 : 4;
 }
 

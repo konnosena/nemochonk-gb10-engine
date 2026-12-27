@@ -134,6 +134,41 @@ def test_low_scale_layer(layer):
     assert torch.equal(got.float() * 2.0**k2, run_v7(layer, x, ids, w, 4).float())
 
 
+def run_dense(L, x, ids, w):
+    h = torch.randn((ids.numel(), 4096), dtype=x.dtype, device="cuda", generator=torch.Generator("cuda").manual_seed(0))
+    out = torch.empty((ids.numel(), H), dtype=x.dtype, device="cuda")
+    cfg = sw2.dense_cfg(1)
+    al = moe_align_block_size(ids, cfg["BM"], L.E, None, ignore_invalid_experts=True)
+    sw2.dense_w2(h, L.W2, L.S2, out, *al, cfg)
+    return out
+
+
+@pytest.mark.parametrize("kernel", ["v5", "v6 h mxfp8", "v6 tma", "v6 cp.async", "v7", "dense"])
+def test_packed_w2_scales_do_not_change_the_output(layer, monkeypatch, kernel):
+    L = copy.copy(layer)
+    L.S2 = sw2.pack_scales(layer.S2)
+    assert torch.equal(sw2.unpack_scales(L.S2), layer.S2)
+    monkeypatch.setattr(sw2, "FUSED_V6", False)
+    monkeypatch.setattr(sw2, "FUSED_V6_VARIANT", 0 if kernel == "v6 h mxfp8" else 1)
+    monkeypatch.setattr(sw2, "FUSED_V6_CPA", kernel == "v6 cp.async")
+    monkeypatch.setattr(sw2, "FUSED_V6_CPA_MIN_M", 0)
+    x, ids, w = layer.batch(700)
+
+    def run(L):
+        if kernel == "dense":
+            return run_dense(L, x, ids, w)
+        if kernel == "v7":
+            return run_v7(L, x, ids, w, 0)
+        if kernel != "v5":
+            return run_v6(L, x, ids, w)
+        slots = x.new_empty((ids.numel(), H))
+        al = moe_align_block_size(ids, sw2.fused_bm(), L.E, None, ignore_invalid_experts=True)
+        sw2.fused_moe_prefill(x, ids.shape[1], L.W1, L.S1, L.W2, L.S2, slots, *al, L.clamp)
+        return slots
+
+    assert torch.equal(run(L), run(layer))
+
+
 def test_scale_limit(layer):
     s = layer.S1.clone()
     s[0, 0, 0] = 128

@@ -22,6 +22,11 @@ HIDDEN = 3072
 ROWS = 389  # not a multiple of any tile
 
 
+@pytest.fixture(autouse=True)
+def min_tokens(monkeypatch):
+    monkeypatch.setattr(trunk_fused, "MIN_TOKENS", 385)  # below ROWS, or wide_hq takes the Triton path
+
+
 def rand(*shape, seed: int, scale: float = 1.0, dtype=torch.bfloat16) -> torch.Tensor:
     """Normal values with a few large columns."""
     g = torch.Generator("cuda").manual_seed(seed)

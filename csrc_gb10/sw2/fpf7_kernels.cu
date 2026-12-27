@@ -28,6 +28,7 @@
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <math.h>
 #include <stdint.h>
 
 namespace {
@@ -638,8 +639,6 @@ int launch_t(const Args& a, int nblocks, cudaStream_t st) {
   return cudaGetLastError() == cudaSuccess ? 0 : 4;
 }
 
-float p2(int e) { return e >= 0 ? static_cast<float>(1ull << e) : 1.f / static_cast<float>(1ull << -e); }
-
 size_t lock_bytes(int nslots) { return (static_cast<size_t>(nslots) * 4 + 255) & ~static_cast<size_t>(255); }
 
 }  // namespace
@@ -697,15 +696,15 @@ int fpf7_launch(int variant, const void* xq, const void* xs, const void* rs, int
   a.pf1 = pf1;
   a.pf2 = pf2;
   // ue4m3 exponent field f = e8 - base is the factor 2^(f - 7): 2^(e8 - 127) = 2^(f - 7) 2^(base - 120)
-  a.gu_mul = p2(static_cast<int>(a.base1) - 120) / clamp;
+  a.gu_mul = ldexpf(1.f / clamp, smax1 - 15 - 120);
   // h <= clamp^2: scale h by the largest power of two that keeps clamp^2 / 6 inside ue4m3 (<= 448)
   int sh = 0;
-  while (sh < 30 && clamp * clamp / 6.f * p2(sh + 1) <= 448.f) ++sh;
-  while (clamp * clamp / 6.f * p2(sh) > 448.f) --sh;
-  a.h_top = clamp * clamp * p2(sh);
+  while (sh < 30 && ldexpf(clamp * clamp / 6.f, sh + 1) <= 448.f) ++sh;
+  while (ldexpf(clamp * clamp / 6.f, sh) > 448.f) --sh;
+  a.h_top = ldexpf(clamp * clamp, sh);
   a.h_top6 = a.h_top / 6.f;
   a.zero = 0;
-  a.out_mul = p2(static_cast<int>(a.base2) - 120) / p2(sh);
+  a.out_mul = ldexpf(1.f, smax2 - 15 - 120 - sh);
   cudaStream_t st = static_cast<cudaStream_t>(stream);
   if (variant & 4) return (variant & 1) ? launch_t<1, 2>(a, nblocks, st) : launch_t<0, 2>(a, nblocks, st);
   return (variant & 1) ? launch_t<1, 1>(a, nblocks, st) : launch_t<0, 1>(a, nblocks, st);

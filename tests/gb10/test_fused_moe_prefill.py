@@ -124,6 +124,16 @@ def test_scales_far_below_the_largest(layer):
     assert relerr(run_v7(L, x, ids, w, 0), reference(L, x, ids, w)) < 0.12
 
 
+def test_low_scale_layer(layer):
+    """Weight scales around 2^-67: with inputs larger by the same factor, the output only moves by W2's power of two."""
+    x, ids, w = layer.batch(300)
+    k1, k2 = (int(s.max()) - 60 for s in (layer.S1, layer.S2))
+    L = copy.copy(layer)
+    L.S1, L.S2 = layer.S1 - k1, layer.S2 - k2
+    got = run_v7(L, x * 2.0**k1, ids, w, 4)
+    assert torch.equal(got.float() * 2.0**k2, run_v7(layer, x, ids, w, 4).float())
+
+
 def test_scale_limit(layer):
     s = layer.S1.clone()
     s[0, 0, 0] = 128

@@ -129,5 +129,19 @@ __device__ __forceinline__ void unpack8(float (&x)[8], const uint4& v) {
 __device__ __forceinline__ uint4 pack8(const float (&x)[8]) {
   return make_uint4(pack2(x[0], x[1]), pack2(x[2], x[3]), pack2(x[4], x[5]), pack2(x[6], x[7]));
 }
+// 8 of the n values of an INT8 row (the values, then n / 32 BF16 scales); called by the whole warp, stores where `on`
+__device__ __forceinline__ void store_s8(uint8_t* row, int n, int col, const float (&x)[8], bool on = true) {
+  float am = 0.f;
+#pragma unroll
+  for (int e = 0; e < 8; ++e) am = fmaxf(am, fabsf(x[e]));
+  am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+  am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+  // one BF16 ulp up, so |x / scale| <= 127
+  const __nv_bfloat16 c = __float2bfloat16(am * ((1.f + 0x1p-8f) / 127.f));
+  const float cf = __bfloat162float(c), inv = cf > 0.f ? __frcp_rn(cf) : 0.f;
+  if (!on) return;
+  *reinterpret_cast<uint2*>(row + col) = make_uint2(s8x4(x, inv), s8x4(x + 4, inv));
+  if (col % 32 == 0) reinterpret_cast<__nv_bfloat16*>(row + n)[col / 32] = c;
+}
 
 }  // namespace tpf

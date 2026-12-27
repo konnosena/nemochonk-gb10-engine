@@ -391,6 +391,7 @@ class MistralLatentMoE(nn.Module):
             reduce_results=reduce_results,
         )
         self.fused_key = trunk_fused.register_moe(self)
+        self.s8_update = False  # trunk_fused.moe_outputs: large calls leave the residual update in INT8
 
     def routed_prologue(
         self,

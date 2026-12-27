@@ -258,6 +258,12 @@ def _wide_hq_fake(
     store_streams: bool,
     s8_in: bool,
     s8_out: bool,
+    premix_in: bool = False,
+    next_retention_logit: torch.Tensor | None = None,
+    next_forget: float = 0.0,
+    next_read_logit: torch.Tensor | None = None,
+    s8_update: bool = False,
+    s8_update0: bool = False,
 ) -> _HqOutputs:
     new_streams = (
         torch.empty_like(streams, memory_format=torch.contiguous_format)
@@ -297,6 +303,12 @@ def _wide_hq(
     store_streams: bool,
     s8_in: bool,
     s8_out: bool,
+    premix_in: bool = False,
+    next_retention_logit: torch.Tensor | None = None,
+    next_forget: float = 0.0,
+    next_read_logit: torch.Tensor | None = None,
+    s8_update: bool = False,
+    s8_update0: bool = False,
 ) -> _HqOutputs:
     outputs = _wide_hq_fake(streams, update, extra_update, write_logit, retention_logit, max_forget,
                             read_logit, weight, eps, store_normed, mode, min_rows, read_logit2, weight2,
@@ -334,7 +346,9 @@ def _wide_hq(
             None if update0 is None else (write_logit0, retention_logit0, max_forget0, update0),
             ((read_logit, weight, out, q, s, ts, eps, qm, sn),
              (read_logit2, weight2, out2, q2, s2, ts2, eps2, qm2, sn2) if read2 else None),
-            s8_in, s8_out)
+            s8_in, s8_out, premix_in=premix_in,
+            premix=None if next_read_logit is None else (next_retention_logit, next_forget, next_read_logit),
+            s8_updates=(s8_update, s8_update0))
         return outputs
     assert not (s8_in or s8_out) or num_tokens < trunk_fused.MIN_TOKENS, "INT8 streams need the CUDA kernel"
     if not _LOGGED:
@@ -377,12 +391,15 @@ direct_register_custom_op(
 
 
 def wide_reads_hq(streams, reads, connection, update, extra_update, modes=None, *, pending=None,
-                  store_streams=True, s8_in=False, s8_out=False):
+                  store_streams=True, s8_in=False, s8_out=False, premix_in=False, next_pass=None,
+                  s8_updates=(False, False)):
     """wide_residual.wide_reads with Humming-format outputs for the reads whose linear opted in.
 
     pending = (connection0, update0): a write whose new streams were not stored (store_streams=False on the
     earlier call); it is redone here, in the same arithmetic, before this call's write (VLLM_ML5_WIDE_DEFER).
-    s8_in / s8_out: large calls find / leave the streams in the INT8 format (VLLM_ML5_WIDE_S8).
+    s8_in / s8_out: large calls find / leave the streams in the INT8 format (VLLM_ML5_WIDE_S8). next_pass = (connection,
+    readout) of the next call, if that does not store the streams: large calls also leave the streams' share of its read,
+    which it takes with premix_in instead of the streams. s8_updates: in large calls the update, the pending one are INT8.
     """
     if modes is None:
         modes = [mode_of(r.linear) if HQ else (0, 0) for r in reads]
@@ -409,6 +426,11 @@ def wide_reads_hq(streams, reads, connection, update, extra_update, modes=None, 
         store_streams,
         s8_in,
         s8_out,
+        premix_in,
+        next_pass[0].retention_logit if next_pass is not None else None,
+        next_pass[0].max_forget if next_pass is not None else 0.0,
+        next_pass[1].read_logit if next_pass is not None else None,
+        *s8_updates,
     )
     results = []
     for i, (r, (m, mr)) in enumerate(zip(reads, modes, strict=True)):

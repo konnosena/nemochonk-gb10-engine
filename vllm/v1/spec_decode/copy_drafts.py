@@ -31,7 +31,7 @@ _MAX_PAUSE = 64
 
 def copy_widths(num_copies: int, num_drafter_tokens: int) -> list[int]:
     """The numbers of copies that a step may verify, from the first try upwards."""
-    widths = [3, 7, 15, 31, 63]
+    widths = [7, 15, 31]
     return [w for w in widths if num_drafter_tokens < w < num_copies] + [num_copies]
 
 

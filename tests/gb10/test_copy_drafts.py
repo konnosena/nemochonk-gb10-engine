@@ -541,8 +541,8 @@ def test_copies_grow_while_they_are_right(num_requests):
         planner.finish_step(request, width if num_accepted is None else num_accepted)
         return width
 
-    grown = [3, 7, 15, 31, 31] if num_requests == 1 else [3, 7, 15, 15, 15]
+    grown = [7, 15, 31, 31] if num_requests == 1 else [7, 15, 15, 15]
     assert [step(None) for _ in grown] == grown
-    assert [step(2), step(0), step(1)] == [grown[-1], 3, 1]
+    assert [step(2), step(0), step(1)] == [grown[-1], 7, 1]
     # A copy wrong from its first token pauses copying, ever longer.
-    assert [step(0) for _ in range(9)] == [3, 1, 1, 3, 1, 1, 1, 1, 3]
+    assert [step(0) for _ in range(9)] == [7, 1, 1, 7, 1, 1, 1, 1, 7]

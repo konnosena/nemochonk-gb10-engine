@@ -16,6 +16,23 @@ class StructuredOutputsWorker:
         self.logits_indices = UvaBufferPool(1, torch.int32)
         self.grammar_bitmask = UvaBufferPool((1, cdiv(vocab_size, 32)), torch.int32)
 
+    def row_bitmasks(
+        self,
+        input_batch: InputBatch,
+        grammar_req_ids: list[str],
+        grammar_bitmask: np.ndarray,
+    ) -> tuple[torch.Tensor, list[int]]:
+        """The bitmasks on the device, and the bitmask of each logits row or -1."""
+        cu_num_logits = input_batch.cu_num_logits_np
+        rows = np.full(cu_num_logits[-1], -1)
+        req_id_to_idx = {req_id: i for i, req_id in enumerate(input_batch.req_ids)}
+        stride = len(grammar_bitmask) // len(grammar_req_ids)
+        for i, req_id in enumerate(grammar_req_ids):
+            idx = req_id_to_idx[req_id]
+            of_req = rows[cu_num_logits[idx] : cu_num_logits[idx + 1]][:stride]
+            of_req[:] = i * stride + np.arange(len(of_req))
+        return self.grammar_bitmask.copy_to_uva(grammar_bitmask), rows.tolist()
+
     def apply_grammar_bitmask(
         self,
         logits: torch.Tensor,

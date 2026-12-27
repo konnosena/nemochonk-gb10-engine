@@ -1805,6 +1805,40 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         return block_tables, slot_mappings
 
+    def _screened_logits(
+        self,
+        hidden_states: torch.Tensor,
+        input_batch: InputBatch,
+        grammar_output: GrammarOutput | None,
+    ) -> torch.Tensor | None:
+        """Logits with -inf for tokens that cannot be sampled, after the grammar.
+
+        None if the model has no such head or a request needs all logits.
+        """
+        screen = getattr(self.model, "screened_logits", None)
+        if screen is None or self.masked_token_ids is not None:
+            return None
+        assert self.sampler is not None and self.structured_outputs_worker is not None
+        idx_mapping_np = input_batch.idx_mapping_np
+        cut = self.sampler.logit_cut[idx_mapping_np]
+        if (
+            not np.isfinite(cut).all()
+            or self.sampler.get_logprobs_dims(idx_mapping_np) is not None
+        ):
+            return None
+        masks: tuple[Any, ...] = ()
+        if grammar_output is not None and grammar_output.structured_output_request_ids:
+            masks = self.structured_outputs_worker.row_bitmasks(
+                input_batch,
+                grammar_output.structured_output_request_ids,
+                grammar_output.grammar_bitmask,
+            )
+        return screen(
+            hidden_states,
+            np.repeat(cut, np.diff(input_batch.cu_num_logits_np)).tolist(),
+            *masks,
+        )
+
     def sample(
         self,
         hidden_states: torch.Tensor,
@@ -1832,7 +1866,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             logits = logits[:, : self.vocab_size]
         else:
             sample_hidden_states = hidden_states[input_batch.logits_indices]
-            logits = self.model_state.compute_sample_logits(sample_hidden_states)
+            logits = self._screened_logits(
+                sample_hidden_states, input_batch, grammar_output
+            )
+            if logits is None:
+                logits = self.model_state.compute_sample_logits(sample_hidden_states)
+            else:
+                grammar_output = None
 
         if self.masked_token_ids is not None:
             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))

@@ -757,6 +757,7 @@ int launch_t(const void* x, int ldx, int topk, const void* sid, const void* eid,
 extern "C" {
 
 int fpf6_version() { return 6; }
+int fpf_abi() { return 2; }  // counts changes of the launch signature
 int fpf6_bm() { return BM; }
 int fpf6_smem() { return static_cast<int>(sizeof(Smem)); }
 

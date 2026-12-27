@@ -162,6 +162,13 @@ class SamplingStates:
             or self.top_p.np[req_idx] != 1.0
         )
 
+    def logit_cut(self, req_idx: int) -> float:
+        """Distance from the top logit beyond which greedy or min-p draw no token."""
+        temperature, min_p = self.temperature.np[req_idx], self.min_p.np[req_idx]
+        if temperature == 0.0:
+            return 0.0
+        return float(-temperature * np.log(min_p)) if min_p > 0.0 else np.inf
+
     def any_greedy(self, idx_mapping_np: np.ndarray) -> bool:
         return bool(np.any(self.temperature.np[idx_mapping_np] == 0.0))
 

@@ -1629,6 +1629,10 @@ class MistralLarge5ForConditionalGeneration(
             )
         self._sync_moe_metadata_from_language_model()
 
+    @property
+    def screened_logits(self) -> Callable[..., torch.Tensor] | None:
+        return self.language_model.screened_logits
+
     def _sync_moe_metadata_from_language_model(self) -> None:
         lm = self.language_model
         self.expert_weights = lm.expert_weights

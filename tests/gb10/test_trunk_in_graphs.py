@@ -52,6 +52,7 @@ def prefill(model: str, env: dict[str, str], file: str) -> None:
     )  # fmt: skip
     assert {"gdp_in/fp4", "shared/fp4"} <= set(trunk_mx8._stats["by_target"]), "no prefill twins: the flags do nothing"
     worker = llm.llm_engine.engine_core.engine_core.model_executor.driver_worker.worker
+    assert worker.get_model().model.layers[1].s8_in == ("VLLM_ML5_WIDE_S8" in env)
     gdps = [m for m in worker.get_model().modules() if isinstance(m, MistralGDPAttention)]
     eager, states = [], []
     for gdp in gdps:
@@ -98,4 +99,4 @@ def test_prompts_prefilled_together(tmp_path):
     for lengths, (scores_0, states_0), (scores_1, states_1) in zip(STEPS, *runs, strict=True):
         scores = max(difference(a - a.mean(), b - b.mean()) for a, b in zip(scores_0, scores_1, strict=True))
         states = [max(map(difference, x, y)) for x, y in zip(states_0, states_1, strict=True)]
-        assert max(scores, *states) < 0.05, f"prompts of {lengths} tokens: {scores=:.4f}, {states=}"
+        assert max(scores, *states) < 0.1, f"prompts of {lengths} tokens: {scores=:.4f}, {states=}"

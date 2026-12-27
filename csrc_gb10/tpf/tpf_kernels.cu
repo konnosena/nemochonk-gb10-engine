@@ -34,7 +34,12 @@ __global__ void tpf_conv_state_kernel(const __nv_bfloat16* tail, __nv_bfloat16* 
   }
 }
 
-constexpr int A_CHUNK = 8 << 20;  // bytes of the input per chunk of TileOrder; 4 .. 12 MB take the same time
+// Rows of tiles per chunk of TileOrder. Weights that stay in L2 are best read by few SMs at a time (3 .. 6 rows of tiles
+// take the same time); for larger ones the chunk of the input stays there, 8 MB of it.
+int chunk_tiles(int step, int row_bytes, long long weight_bytes) {
+  constexpr int MB = 1 << 20;
+  return weight_bytes <= 8 * MB ? 5 : max(1, 8 * MB / (step * row_bytes));
+}
 
 int num_sms() {
   int dev = 0, n = 0;
@@ -57,7 +62,8 @@ int launch(const Operands& p, int rows, int N, const Epi& epi, void* stream) {
   if (p.kb0 % (SB * GS<FP4>) != 0 || p.KB % SB != 0 || N % 8 != 0) return 1;
   constexpr int STEP = BM - Epi::HALO;
   const int row_bytes = p.KB + p.KB / (FP4 ? 8 : 32);
-  const TileOrder order{(rows + STEP - 1) / STEP, (N + BN - 1) / BN, max(1, A_CHUNK / (STEP * row_bytes))};
+  const TileOrder order{(rows + STEP - 1) / STEP, (N + BN - 1) / BN,
+                        chunk_tiles(STEP, row_bytes, static_cast<long long>(p.KB / SB) * LD * N)};
   const int tiles = order.NM * order.NN;
   if (tiles <= 0) return 0;
   k<<<min(tiles, sms), NT, smem, static_cast<cudaStream_t>(stream)>>>(p, order, rows, epi);

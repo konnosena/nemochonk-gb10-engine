@@ -10,12 +10,11 @@ from vllm.v1.worker.gpu.input_batch import InputBatch
 
 
 class StructuredOutputsWorker:
-    def __init__(self, vocab_size: int, mask_stride: int):
+    def __init__(self, vocab_size: int):
         # The kernel reads each bitmask word once, so it reads them over UVA.
         # Start at one row: the pools grow to the largest batch actually seen.
         self.logits_indices = UvaBufferPool(1, torch.int32)
         self.grammar_bitmask = UvaBufferPool((1, cdiv(vocab_size, 32)), torch.int32)
-        self.mask_stride = mask_stride
 
     def apply_grammar_bitmask(
         self,
@@ -27,16 +26,17 @@ class StructuredOutputsWorker:
         if not grammar_req_ids:
             return
 
-        # Each grammar request owns `mask_stride` bitmask rows. Key them by
+        # Each grammar request owns as many bitmask rows as the others. Key them by
         # (request, position); the kernel skips positions beyond the device
         # cu_num_logits, which adaptive verification may trim.
         req_id_to_idx = {req_id: i for i, req_id in enumerate(input_batch.req_ids)}
-        mapping = [
-            req_id_to_idx[req_id] * self.mask_stride + position
-            for req_id in grammar_req_ids
-            for position in range(self.mask_stride)
-        ]
         num_masks = grammar_bitmask.shape[0]
+        mask_stride = num_masks // len(grammar_req_ids)
+        mapping = [
+            req_id_to_idx[req_id] * mask_stride + position
+            for req_id in grammar_req_ids
+            for position in range(mask_stride)
+        ]
         assert num_masks == len(mapping)
         logits_indices = self.logits_indices.copy_to_uva(mapping)
         bitmask = self.grammar_bitmask.copy_to_uva(grammar_bitmask)
@@ -51,14 +51,14 @@ class StructuredOutputsWorker:
             bitmask,
             bitmask.stride(0),
             vocab_size,
-            MASK_STRIDE=self.mask_stride,
+            mask_stride,
         )
 
 
 # Adapted from
 # https://github.com/mlc-ai/xgrammar/blob/main/python/xgrammar/kernels/apply_token_bitmask_inplace_triton.py
 @triton.heuristics({"BLOCK_SIZE": lambda args: 8192})
-@triton.jit
+@triton.jit(do_not_specialize=["mask_stride"])
 def _apply_grammar_bitmask_kernel(
     logits_ptr,
     logits_stride,
@@ -67,13 +67,13 @@ def _apply_grammar_bitmask_kernel(
     bitmask_ptr,
     bitmask_stride,
     vocab_size,
-    MASK_STRIDE: tl.constexpr,
+    mask_stride,
     BLOCK_SIZE: tl.constexpr,
 ):
     bitmask_idx = tl.program_id(0)
     mapping_idx = tl.load(logits_indices_ptr + bitmask_idx)
-    req_idx = mapping_idx // MASK_STRIDE
-    position_idx = mapping_idx % MASK_STRIDE
+    req_idx = mapping_idx // mask_stride
+    position_idx = mapping_idx % mask_stride
     logits_idx = tl.load(cu_num_logits_ptr + req_idx)
     num_req_logits = tl.load(cu_num_logits_ptr + req_idx + 1) - logits_idx
     logits_idx += position_idx

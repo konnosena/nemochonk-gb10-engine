@@ -576,8 +576,9 @@ class SpeculativeConfig:
 
     copy_min_match: int | None = Field(default=None, ge=2)
     """Verify tokens copied from the request's own prompt and output in place of
-    the drafter's, when at least this many of its last tokens occurred in it
-    before. `num_speculative_tokens` is then the most tokens copied per step, and
+    the drafter's, when at least this many of its last tokens (8 for the prompt)
+    occurred in it before. `num_speculative_tokens` is then the most tokens copied
+    per step, by a request that runs alone, and
     `num_speculative_tokens_per_batch_size` gives the drafter's own depth. Unset
     copies nothing."""
 

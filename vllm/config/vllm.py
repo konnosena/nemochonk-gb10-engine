@@ -868,8 +868,13 @@ class VllmConfig:
             if batch_size > 0
         }
         if speculative_config.copy_min_match is not None:
+            from vllm.v1.spec_decode.copy_drafts import copy_widths
+
             # A request running alone that verifies copied drafts.
-            query_lens[decode_query_len] = 1
+            widths = copy_widths(
+                self.num_speculative_tokens, speculative_config.max_drafter_tokens
+            )
+            query_lens.update((k + num_new_sampled_tokens, 1) for k in widths)
         return query_lens
 
     def get_copy_decode_cudagraph_token_sizes(self) -> list[int]:
@@ -878,22 +883,25 @@ class VllmConfig:
         speculative_config = self.speculative_config
         if speculative_config is None or speculative_config.copy_min_match is None:
             return []
-        from vllm.v1.spec_decode.copy_drafts import MAX_COPY_BATCH, MAX_COPY_REQS
+        from vllm.v1.spec_decode.copy_drafts import (
+            MAX_COPY_BATCH,
+            MAX_COPY_REQS,
+            MAX_SHARED_COPIES,
+        )
 
         num_drafts = self.num_spec_tokens_for_verification
         by_query_len = self.get_decode_cudagraph_query_lens(1 + num_drafts)
+        window = 1 + min(num_drafts, MAX_SHARED_COPIES)
         most = max(
             (
                 min(max_reqs, MAX_COPY_BATCH) * query_len
-                + MAX_COPY_REQS * (1 + num_drafts - query_len)
+                + MAX_COPY_REQS * (window - query_len)
                 for query_len, max_reqs in by_query_len.items()
                 if max_reqs > 1 and query_len > 1
             ),
             default=0,
         )
-        # From one request with copies and one with a single draft.
-        least = 1 + num_drafts + 2
-        return [n for n in range(4, most + 4, 4) if n >= least]
+        return list(range(8, most + 4, 4))
 
     def get_draft_decode_cudagraph_request_sizes(self) -> list[int]:
         """Request counts of the FULL graphs of one-token draft decodes (see
@@ -3146,8 +3154,8 @@ class VllmConfig:
             # up to within the shared bound.
             query_lens = set(target_query_lens)
             if self.get_copy_decode_cudagraph_token_sizes():
-                # That of copied drafts has graphs of its own.
-                query_lens.discard(self.uniform_decode_query_len)
+                # Those of copied drafts have graphs of their own.
+                query_lens = {q for q in query_lens if target_query_lens[q] > 1}
             decode_sizes = sorted(
                 {
                     min(cdiv(s, q), max_num_seqs)

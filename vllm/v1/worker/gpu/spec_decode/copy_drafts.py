@@ -2,14 +2,16 @@
 # SPDX-FileCopyrightText: Copyright 2026 NemoChonk GB10 contributors
 """Drafts copied from the request's own tokens.
 
-When the last `copy_min_match` or more tokens of a request occurred before in it,
-the tokens that followed the longest (then latest) earlier occurrence replace the
-drafter's tokens. Only the request's own prompt and output are searched.
+When the last `copy_min_match` or more tokens of a request occurred before in it, or
+`MIN_PROMPT_MATCH` in its prompt, the tokens that followed the longest (then latest)
+earlier occurrence replace the drafter's tokens. Only the request's own prompt and
+output are searched.
 """
 
 import torch
 
 from vllm.triton_utils import tl, triton
+from vllm.v1.spec_decode.copy_drafts import MIN_PROMPT_MATCH
 
 # Longer matches are not told apart: the latest one wins.
 MAX_MATCH = 32
@@ -22,9 +24,11 @@ def _find_match_kernel(
     token_ids_stride: tl.int64,
     idx_mapping_ptr,  # [num_reqs]
     total_len_ptr,  # [max_num_reqs]
+    prompt_len_ptr,  # [max_num_reqs]
     num_sampled_ptr,  # [num_reqs]
     best_ptr,  # [num_reqs] match length << 32 | end of the match, 0 without one
     MIN_MATCH: tl.constexpr,
+    MIN_PROMPT_MATCH: tl.constexpr,
     MAX_MATCH: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -46,7 +50,9 @@ def _find_match_kernel(
         length += alive.to(tl.int64)
         searching = tl.where(back < MAX_MATCH, tl.max(alive.to(tl.int32), axis=0), 0)
         back += 1
-    best = tl.max(tl.where(length >= MIN_MATCH, (length << 32) | ends, 0), axis=0)
+    in_prompt = ends <= tl.load(prompt_len_ptr + slot)
+    enough = length >= tl.where(in_prompt, MIN_PROMPT_MATCH, MIN_MATCH)
+    best = tl.max(tl.where(enough, (length << 32) | ends, 0), axis=0)
     if best > 0:
         tl.atomic_max(best_ptr + row, best)
 
@@ -97,6 +103,8 @@ class CopyDrafter:
         token_ids: torch.Tensor,
         # [max_num_reqs]
         total_len: torch.Tensor,
+        # [max_num_reqs]
+        prompt_len: torch.Tensor,
         # [num_reqs]
         idx_mapping: torch.Tensor,
         # [num_reqs]
@@ -114,9 +122,11 @@ class CopyDrafter:
             token_ids.stride(0),
             idx_mapping,
             total_len,
+            prompt_len,
             num_sampled,
             best,
             MIN_MATCH=self.min_match,
+            MIN_PROMPT_MATCH=min(MIN_PROMPT_MATCH, self.min_match),
             MAX_MATCH=max(MAX_MATCH, self.min_match),
             BLOCK=_BLOCK,
         )

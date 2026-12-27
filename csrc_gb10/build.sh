@@ -4,12 +4,12 @@
 #
 # Builds the GB10 (sm_121a) CUDA kernels of the engine with nvcc from CUDA 13.0 and places the shared
 # libraries where the Python side loads them with ctypes:
-#   vllm/models/mistral/mistral_large5/nvidia/{sw2,fidx,wyp}/_*_C.so
+#   vllm/models/mistral/mistral_large5/nvidia/{sw2,fidx,wyp,tpf,smqa}/_*_C.so
 # The kernels are plain CUDA (extern "C" launchers, no PyTorch ABI coupling), so they are built on the host.
 # Each library is written to a temporary file and renamed, so a running server keeps its mapped copy.
 #
 #   csrc_gb10/build.sh            # all kernels
-#   csrc_gb10/build.sh fidx       # only the named ones (sw2 sw2p fpf fpf6 fpf7 fidx wyp wyr)
+#   csrc_gb10/build.sh fidx       # only the named ones (sw2 sw2p fpf fpf6 fpf7 fidx wyp wyr tpf smqa)
 #   NVCC=/path/to/nvcc OUT_ROOT=/elsewhere csrc_gb10/build.sh
 #   ARCH=120a csrc_gb10/build.sh fpf6 fpf7   # for a desktop GPU of the same generation (kernel tests)
 set -euo pipefail
@@ -38,6 +38,7 @@ TARGETS=(
   "wyp:wyp/wyp_kernels.cu:wyp:_wyp_C.so:"
   "wyr:wyp/wyr_kernels.cu:wyp:_wyr_C.so:"
   "tpf:tpf/tpf_kernels.cu:tpf:_tpf_C.so:"
+  "smqa:smqa/smqa_kernels.cu:smqa:_smqa_C.so:"
 )
 
 SELECTED=("$@")

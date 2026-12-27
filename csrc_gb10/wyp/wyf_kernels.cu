@@ -25,6 +25,7 @@ constexpr int BV = 32;                  // V columns of a block
 constexpr int QR = 24;                  // q rows of a stage (a chunk owns up to 22 tokens)
 constexpr int VALUE = 0, SOLVE = 2, LOAD = 4, OUT = 6, NT = 7 * 32;  // first warps of the roles
 constexpr int NST = 2;
+constexpr int PF = 128, PG = 8;  // tokens between a chunk and its prefetch, tokens per prefetch
 
 struct Prm {
   const uint8_t* q8;  // per row INT8 q [H][128], k [H][3][128], at byte q8s their FP32 scales; row stride s8 bytes
@@ -54,7 +55,8 @@ struct Prm {
   const int* ck;  // per sequence the chunk after which the state also goes to ckst, or -1
   float* ckst;
   long long ck_row, ck_head;
-  int H;
+  int* claims;  // per PG tokens the last launch that prefetched them
+  int launch, H;
 };
 
 struct __align__(16) Stage {
@@ -132,21 +134,23 @@ __device__ __forceinline__ void prefetch_l2(const void* p, int bytes) {
   asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;\n" ::"l"(p), "r"(bytes));
 }
 
-__device__ __forceinline__ void load_loop(const Prm& p, const Seq& sq, Smem& sm, int iv, int h) {
+__device__ __forceinline__ void load_loop(const Prm& p, const Seq& sq, Smem& sm, int iv, int h, int n_seq) {
   const int i = threadIdx.x - LOAD * 32, lane = i & 31;
   const float a = -expf(p.a_log[h]), dt = p.dt_bias[h];
-  // DRAM -> L2, a token row per thread; one V half does it for both
-  auto prefetch = [&](int t) {
-    if (iv != 0 || t >= sq.T) return;
-    const uint8_t* row = p.q8 + (sq.bos + t) * p.s8;
-    prefetch_l2(row + h * KD, KD);
-    prefetch_l2(row + (p.H + h * NH) * KD, NH * KD);
-    prefetch_l2(p.v + (sq.bos + t) * p.sv + h * NH * VD, NH * VD * 2);
-    if (p.y != nullptr) prefetch_l2(p.gate + (sq.bos + t) * p.sv + h * VD, VD * 2);
+  // DRAM -> L2: the first block that gets near a group of tokens asks for their rows, for all heads. So DRAM sees whole rows,
+  // and the blocks behind catch up from L2.
+  int* claims = p.claims + sq.bos / PG + n_seq;
+  auto prefetch_group = [&](int g) {
+    if (PG * g >= sq.T || atomicExch(claims + g, p.launch) == p.launch) return;
+    for (long long r = sq.bos + PG * g; r < sq.bos + min(PG * (g + 1), sq.T); ++r) {
+      prefetch_l2(p.q8 + r * p.s8, p.q8s + 4 * p.H * (1 + NH));
+      prefetch_l2(p.v + r * p.sv, 2 * p.H * VD * (p.y != nullptr ? NH + 1 : NH));
+    }
   };
-  prefetch(i);
+  if (i < PF / PG) prefetch_group(i);
   for (int c = 0; c < sq.chunks; ++c) {
-    if (i < BT / NH + 1) prefetch(64 + c * BT / NH + i);
+    const int g0 = (PF + c * BT / NH + PG - 1) / PG, g1 = (PF + (c + 1) * BT / NH + PG - 1) / PG;
+    if (g0 + i < g1) prefetch_group(g0 + i);
     const Chunk ch(c, sq.T);
     const int s = ch.s0 + i, t = s / NH, j = s - NH * t, last = (ch.s0 + BT - 1) / NH - ch.ta;
     const bool valid = t < sq.T;
@@ -543,7 +547,7 @@ __global__ void __cluster_dims__(VD / BV, 1, 1) __launch_bounds__(NT, 1) wyf_ker
   }
   cluster_sync();
   if (warp >= OUT) out_loop(p, sq, sm, iv, h);
-  else if (warp >= LOAD) load_loop(p, sq, sm, iv, h);
+  else if (warp >= LOAD) load_loop(p, sq, sm, iv, h, n);
   else if (warp >= SOLVE) solve_loop(sq, sm);
   else value_loop(p, sq, sm, iv, h, n);
 }
@@ -560,7 +564,7 @@ int wyf_launch(const void* q8, long long s8, long long q8s, const void* v, long 
                int has_lb, float scale, void* out, long long so, const void* gate, const void* nw, float eps, void* y,
                void* ys, void* st, long long st_row, long long st_head,
                const void* sidx, const void* has, const void* cu, int N, const void* ck, void* ckst, long long ck_row,
-               long long ck_head, int H, void* stream) {
+               long long ck_head, void* claims, int launch, int H, void* stream) {
   static const cudaError_t attr =
       cudaFuncSetAttribute(wyf_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(Smem));
   if (attr != cudaSuccess) return 3;
@@ -577,7 +581,7 @@ int wyf_launch(const void* q8, long long s8, long long q8s, const void* v, long 
   p.st = static_cast<float*>(st); p.st_row = st_row; p.st_head = st_head;
   p.sidx = static_cast<const int*>(sidx); p.has = static_cast<const uint8_t*>(has); p.cu = static_cast<const int*>(cu);
   p.ck = static_cast<const int*>(ck); p.ckst = static_cast<float*>(ckst); p.ck_row = ck_row; p.ck_head = ck_head;
-  p.H = H;
+  p.claims = static_cast<int*>(claims); p.launch = launch; p.H = H;
   wyf_kernel<<<dim3(VD / BV, H, N), NT, sizeof(Smem), static_cast<cudaStream_t>(stream)>>>(p);
   return cudaGetLastError() == cudaSuccess ? 0 : 4;
 }

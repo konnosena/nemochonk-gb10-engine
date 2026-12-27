@@ -569,9 +569,23 @@ def _libwyf():
         vp, i, f, ll = ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_longlong
         lib.wyf_launch.argtypes = [
             vp, ll, ll, vp, ll, vp, ll, i, vp, ll, i, vp, vp, f, i, f, vp, ll, vp, vp, f, vp, vp,
-            vp, ll, ll, vp, vp, vp, i, vp, vp, ll, ll, i, vp]
+            vp, ll, ll, vp, vp, vp, i, vp, vp, ll, ll, vp, i, i, vp]
         _LIBWYF = lib
     return _LIBWYF
+
+
+_CLAIMS: torch.Tensor | None = None
+_LAUNCHES = 0
+
+
+def _claims(x: torch.Tensor, n_seq: int) -> tuple[int, int]:
+    """wyf's prefetch claims (an int per 8 tokens, shared by all launches) and the number of this launch."""
+    global _CLAIMS, _LAUNCHES
+    need = x.shape[0] // 8 + n_seq + 1
+    if _CLAIMS is None or _CLAIMS.numel() < need:
+        _CLAIMS = torch.zeros(need, dtype=torch.int32, device=x.device)
+    _LAUNCHES += 1
+    return _CLAIMS.data_ptr(), _LAUNCHES
 
 
 _NORMED: tuple[int, torch.Tensor, torch.Tensor] | None = None
@@ -625,7 +639,7 @@ def gdp_prefill(gdp, metadata, fused: FusedRows, decay, beta_logits, output) -> 
     v = (x[:, nqk:].data_ptr(), x.stride(0))
     out = (output.data_ptr(), output.stride(0))
     states = (ssm_state.data_ptr(), ssm_state.stride(0), ssm_state.stride(1), *seqs,
-              ck[0].data_ptr(), ck[1].data_ptr(), ck[1].stride(0), ck[1].stride(1), heads)
+              ck[0].data_ptr(), ck[1].data_ptr(), ck[1].stride(0), ck[1].stride(1))
     if GDP_WY:
         norm = (None, None, 0.0, None, None)
         if GDP_NORM and gated_hq.takes_mxfp8(gdp.o_norm, gdp.o_proj):
@@ -635,7 +649,7 @@ def gdp_prefill(gdp, metadata, fused: FusedRows, decay, beta_logits, output) -> 
                 t[output.shape[0] :].zero_()
             norm = (x[:, nqkv:].data_ptr(), gdp.o_norm.weight.data_ptr(), gdp.o_norm.eps, q.data_ptr(), s.data_ptr())
             _NORMED = (output.data_ptr(), q, s)
-        rc = _libwyf().wyf_launch(*qk8, *v, *gates, dim_k**-0.5, *out, *norm, *states, stream)
+        rc = _libwyf().wyf_launch(*qk8, *v, *gates, dim_k**-0.5, *out, *norm, *states, *_claims(x, n_seq), heads, stream)
         _check(rc, "wyf_launch")
     else:
         n_chunks = -(-output.shape[0] * n_house // wy._BT) + n_seq
@@ -648,7 +662,7 @@ def gdp_prefill(gdp, metadata, fused: FusedRows, decay, beta_logits, output) -> 
         _check(rc, "wyp_launch")
         rc = wy._libwyr().wyr_launch(
             None, 0, None, 0, None, None, *v, *no_conv, *gates, dim_k**-0.5, _NORM_EPS,
-            *out, t_scr.data_ptr(), m_scr.data_ptr(), *states, 0, *qk8, stream)
+            *out, t_scr.data_ptr(), m_scr.data_ptr(), *states, heads, 0, *qk8, stream)
         _check(rc, "wyr_launch")
     rc = _lib().tpf_conv_state(
         fused.tail.data_ptr(), conv_state.data_ptr(), *conv_state.stride(), *seqs, nqkv, stream)

@@ -467,10 +467,15 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
         return inputs, input_scale, input_scale_2
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        from vllm.models.mistral.mistral_large5.nvidia import sparse_w2 as _sw2
+
         super().process_weights_after_loading(layer)
         sw2 = getattr(layer, "sw2_weight", None)
         self._sw2 = (sw2, layer.sw2_scale) if sw2 is not None else None
         self._fpf_w1 = getattr(layer, "w13_weight", None)  # SW2_FUSED_WS eligibility before the first apply
+        self._fpf7_scales = None
+        if _sw2.FUSED_PF and _sw2.FUSED_V7 and self._sw2 is not None:
+            self._fpf7_scales = _sw2.v7_scale_max(layer.w13_weight_scale, layer.sw2_scale)
         self._sw2_cuda_ok = getattr(layer, "_sw2_cuda_ok", False)
         self._cap_name = getattr(layer, "layer_name", None) or getattr(layer, "prefix", None)
 
@@ -736,8 +741,9 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             # [M * topk, K] (carried in "gate_up_output", workspace2) and the final output: no [M * topk, 4096]
             # BF16 buffers (1.3 GB at 8192 tokens; the shared workspace keeps its peak size)
             c_dtype = self._c_torch_dtype
+            rows = M * (topk + (self._fpf7_scales is not None))  # v7 keeps its quantized x behind the slots
             return {
-                "gate_up_output": {"shape": (M * topk, K), "dtype": c_dtype},
+                "gate_up_output": {"shape": (rows, K), "dtype": c_dtype},
                 "output": {"shape": (M, K), "dtype": c_dtype},
             }, ["gate_up_output", "output"]
         if is_batched:
@@ -1272,7 +1278,8 @@ class HummingIndexedExperts(HummingExpertsBase):
         ):
             return False
         W, Sc = self._sw2
-        bm = _sw2.fused_bm()
+        v7 = M >= _sw2.FUSED_V7_MIN_M and self._fpf7_scales is not None
+        bm = _sw2.FUSED_V7_BM if v7 else _sw2.fused_bm()
         sid, eid, ntp = moe_align_block_size(
             topk_ids, bm, self.global_num_experts, None, ignore_invalid_experts=True,
         )
@@ -1281,10 +1288,18 @@ class HummingIndexedExperts(HummingExpertsBase):
         n_down = M * topk_ids.size(1) * output.size(-1)
         assert gu.dtype == torch.bfloat16 and n_down <= gu.numel()
         down = gu[:n_down].view(-1, output.size(-1))
-        _sw2.fused_moe_prefill(
-            x, topk_ids.size(1), w1, self.quant_config.w1_scale.view(torch.uint8), W, Sc, down,
-            sid, eid, ntp, float(limit),
-        )
+        if v7:
+            _sw2.fused_moe_prefill_v7(
+                x, topk_weights, w1, self.quant_config.w1_scale, W, Sc, self._fpf7_scales, down,
+                gu[n_down:], output, sid, eid, ntp, limit,
+            )
+            if _sw2.FUSED_V7_VARIANT & 1:
+                return True
+        else:
+            _sw2.fused_moe_prefill(
+                x, topk_ids.size(1), w1, self.quant_config.w1_scale.view(torch.uint8), W, Sc, down,
+                sid, eid, ntp, float(limit),
+            )
         moe_fused_mul_sum(
             inputs=down.view(*topk_ids.shape, -1),
             topk_weights=topk_weights,

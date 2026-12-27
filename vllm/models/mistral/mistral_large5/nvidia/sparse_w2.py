@@ -87,7 +87,7 @@ _LIBF6 = None
 # whole align block (64 slots) never read. Smaller steps, and layers whose scales it cannot represent, use v6 / v5.
 # SW2_FUSED_V7_VARIANT: bit 0: 0 = slots, then the top-k sum (deterministic), 1 = BF16 atomics into the output (no
 # slot buffer round trip; the summation order, so the last bit, varies between runs). Bit 1 (+2): ask the L2 to keep
-# the activation scratch (evict_last).
+# the activation scratch (evict_last). Bit 2 (+4): x in two NVFP4 terms (smaller error, more compute in W13).
 # SW2_FUSED_V7_PF1 / _PF2: L2 prefetch distance in 64-neuron chunks for W13 / W2 (0 = off).
 FUSED_V7 = os.environ.get("SW2_FUSED_V7", "0").lower() in ("1", "true")
 FUSED_V7_VARIANT = int(os.environ.get("SW2_FUSED_V7_VARIANT", "0") or 0)
@@ -404,7 +404,7 @@ def _libf7():
     if _LIBF7 is None:
         lib = ctypes.CDLL(os.path.join(os.path.dirname(__file__), "sw2", "_fpf7_C.so"))
         vp, i, f = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
-        lib.fpf7_xprep.argtypes = [vp, i, i, vp, vp, vp, vp, i, vp]
+        lib.fpf7_xprep.argtypes = [vp, i, i, i, vp, vp, vp, vp, i, vp]
         lib.fpf7_launch.argtypes = [i, vp, vp, vp, i] + [vp] * 7 + [i, i, vp, vp, i, i, f, i, i, i, vp, i, vp]
         lib.fpf7_scratch_bytes.argtypes = [i]
         lib.fpf7_scratch_bytes.restype = ctypes.c_longlong
@@ -427,16 +427,17 @@ def fused_moe_prefill_v7(
     variant=FUSED_V7_VARIANT, pf=(FUSED_V7_PF1, FUSED_V7_PF2),
 ) -> None:
     """variant bit 0 = 0: slots[slot, :] = W2[e] relu2(W1[e] x[slot // topk]); 1: out[token, :] = the weighted sum
-    of its slots. work: BF16 scratch of at least [M, 218]; scale_max: v7_scale_max of the layer."""
+    of its slots. work: BF16 scratch of at least [M, 434]; scale_max: v7_scale_max of the layer."""
     M, topk = topk_weights.shape
     lib, stream = _libf7(), torch.cuda.current_stream(x.device).cuda_stream
     nsm = torch.cuda.get_device_properties(x.device).multi_processor_count
     if x.device not in _v7_scratch:
         _v7_scratch[x.device] = torch.zeros(lib.fpf7_scratch_bytes(nsm), dtype=torch.uint8, device=x.device)
     xq = work.data_ptr()
-    xs, rs = xq + 384 * M, xq + 432 * M
+    terms = 2 if variant & 4 else 1
+    xs, rs = xq + 384 * M * terms, xq + 432 * M * terms
     dst = out if variant & 1 else slots
-    rc = lib.fpf7_xprep(x.data_ptr(), x.stride(0), M, xq, xs, rs, out.data_ptr() if variant & 1 else None,
+    rc = lib.fpf7_xprep(x.data_ptr(), x.stride(0), M, terms, xq, xs, rs, out.data_ptr() if variant & 1 else None,
                         out.stride(0), stream)
     rc = rc or lib.fpf7_launch(
         variant, xq, xs, rs, topk, sorted_ids.data_ptr(), expert_ids.data_ptr(), ntp.data_ptr(), W1.data_ptr(),

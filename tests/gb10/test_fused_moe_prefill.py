@@ -71,6 +71,15 @@ def test_error_not_above_v6(layer, tokens, variant):
     assert err < 0.12 and err < 1.05 * relerr(run_v6(layer, x, ids, w), ref)
 
 
+@pytest.mark.parametrize("tokens", [40, 700])
+@pytest.mark.parametrize("variant", [4, 5], ids=["slots", "atomic"])
+def test_second_x_term_halves_the_error(layer, tokens, variant):
+    x, ids, w = layer.batch(tokens)
+    ref = reference(layer, x, ids, w)
+    one_term = relerr(run_v7(layer, x, ids, w, variant & 1), ref)
+    assert relerr(run_v7(layer, x, ids, w, variant), ref) < 0.6 * one_term
+
+
 def test_slot_variant_is_deterministic_and_atomics_agree(layer):
     x, ids, w = layer.batch(500)
     a = run_v7(layer, x, ids, w, 0)

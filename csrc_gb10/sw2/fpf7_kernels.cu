@@ -4,13 +4,15 @@
 //
 // Reads the same weights as v6 (fpf6_kernels.cu describes the layouts and the MMA register facts). Differences:
 //   * x is quantized once per token by fpf7_xprep, not once per slot, to NVFP4: e2m1 with one ue4m3 scale per 16
-//     values (chosen by squared error) and one power-of-two factor per token.
+//     values and one power-of-two factor per token. XT = 1: one term, scale chosen by squared error. XT = 2: a second
+//     NVFP4 term holds the rounding error of the first; W1 runs over both (twice the MMAs of phase 1).
 //   * h is NVFP4 too, so both GEMMs run at the FP4 rate (kind::mxf4nvf4, scale_vec::4X, ue4m3). The E8M0 weight
 //     scales become ue4m3 powers of two: exact inside a 14-binade window below the layer's largest scale; groups
 //     below it (< 2^-14 of the largest) count as zero.
 //   * two phases per block: all of W1 first, then W2. The intermediate neurons that are zero for the whole block are
 //     known before W2 starts and those W2 rows are never read (their h codes are 0 and e2m1 has no inf / nan, so
-//     stale SMEM contents cannot leak into the result). h waits in a scratch slot of the SM (144 KB, meant to stay in L2).
+//     stale SMEM contents cannot leak into the result). h waits in a scratch slot per SM (144 KB, meant to stay in
+//     L2).
 //   * 16 warps that all run MMAs. The MMA unit and the ALUs of an SM partition share its issue slots, so every warp
 //     covers all four 16-row tiles of the block: one preparation of the weight operand serves 16 MMAs. Phase 1: each
 //     warp loads, multiplies and finishes (tanh, square, quantize) one 32-neuron half of every 8th chunk. Phase 2: 12
@@ -39,22 +41,23 @@ constexpr int NW = 16, NT = NW * 32;
 constexpr int NMW = 12;      // phase 2: MMA warps; the other 4 load
 constexpr int SMEM_MAX = 101376;  // sm_12x limit per block
 constexpr int MISC = 2432, ALL = (SMEM_MAX - MISC) & ~127;
-// phase 1: x codes (row stride 400: conflict-free ldmatrix) and scales, then for each of NG chunk groups a ring of RP
-// pieces = PS k-slices (512 B) + PS / 2 scale rows (64 B) of one chunk
+// phase 1: per x term codes (row stride 400: conflict-free ldmatrix) and scales, then for each of NG chunk groups a
+// ring of RP pieces = PS k-slices (512 B) + PS / 2 scale rows (64 B) of one chunk
 constexpr int NG = 8;
 constexpr int LDX = 400, XBYTES = (BM * (LDX + 48) + 127) & ~127;
 constexpr int PS = 4, PPC = 48 / PS, P1 = PS * 512 + PS * 32;
-constexpr int RP = (ALL - XBYTES) / (NG * P1);
+template <int XT>
+constexpr int RING1 = (ALL - XT * XBYTES) / (NG * P1);
+constexpr int RP_MAX = RING1<1>;
 // phase 2: two column passes (64 x 768 fp32 accumulators do not fit the register file); pieces = 64 rows x CB (row
 // stride CB + 16) + 4 CB scales + [BM][32] h codes + [BM][4] h scales
 constexpr int NP = 2, CB = 384 / NP, NCH2 = CB / 32;  // NCH2: 16-byte column groups per loading warp
 constexpr int LD2 = CB + 16, PH = 64 * LD2 + 4 * CB, P2 = PH + BM * 36;
 constexpr int RS = ALL / P2;
-// a chunk uses every ring slot an odd number of times, so the slot phase flips once per chunk
-static_assert(RP >= 3 && PPC % RP == 0 && (PPC / RP) % 2 == 1 && RS >= 4 && NMW == CB / 16, "layout");
+static_assert(RS >= 4 && NMW == CB / 16, "layout");
 
 struct Misc {
-  unsigned long long full1[NG * RP], empty1[NG * RP], full2[RS], empty2[RS], p1done;
+  unsigned long long full1[NG * RP_MAX], empty1[NG * RP_MAX], full2[RS], empty2[RS], p1done;
   uint32_t live[NCH][2];  // [chunk][32-k half]
   int rows[BM];
   float rs[BM], tw[BM];
@@ -79,17 +82,22 @@ __device__ __forceinline__ void mbar_wait(unsigned long long* b, uint32_t parity
       "r"(parity)
       : "memory");
 }
-__device__ __forceinline__ void cp16(void* dst, const void* src) {
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_u32(dst)), "l"(src) : "memory");
+// SMEM address of a cp.async, in one general register. ptxas may fold a warp-uniform part of the address into the
+// instruction ([R + UR + imm]); the GPU rejects that form (illegal instruction). A xor with a zero ptxas cannot see
+// (Args::zero) stops the folding. p must contain the thread's own offset; add only compile-time constants to the
+// result.
+__device__ __forceinline__ uint32_t cp_addr(const void* p, uint32_t zero) { return smem_u32(p) ^ zero; }
+__device__ __forceinline__ void cp16(uint32_t dst, const void* src) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(dst), "l"(src) : "memory");
 }
-__device__ __forceinline__ void cp16_if(bool cond, void* dst, const void* src) {
+__device__ __forceinline__ void cp16_if(bool cond, uint32_t dst, const void* src) {
   asm volatile("{\n.reg .pred p;\nsetp.ne.s32 p, %2, 0;\n@p cp.async.cg.shared.global [%0], [%1], 16;\n}\n" ::"r"(
-                   smem_u32(dst)),
+                   dst),
                "l"(src), "r"(static_cast<int>(cond))
                : "memory");
 }
-__device__ __forceinline__ void cp16(void* dst, const void* src, uint64_t pol) {
-  asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n" ::"r"(smem_u32(dst)), "l"(src), "l"(pol)
+__device__ __forceinline__ void cp16(uint32_t dst, const void* src, uint64_t pol) {
+  asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(src), "l"(pol)
                : "memory");
 }
 __device__ __forceinline__ void cp_wait_all() { asm volatile("cp.async.wait_all;\n" ::: "memory"); }
@@ -192,7 +200,7 @@ __device__ __forceinline__ float exp2i(int e) { return __uint_as_float(static_ca
 // one warp per token: lanes 0..23 own one 32-value group; every lane clears 3 x 16 B of the output row
 __global__ void xprep_kernel(const __nv_bfloat16* __restrict__ x, int ldx, int M, uint8_t* __restrict__ xq,
                              uint8_t* __restrict__ xs, float* __restrict__ rs, __nv_bfloat16* __restrict__ zero,
-                             int ldz) {
+                             int ldz, int terms) {
   const int tok = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (tok >= M) return;
   const uint64_t pol = evict_last();
@@ -229,49 +237,57 @@ __global__ void xprep_kernel(const __nv_bfloat16* __restrict__ x, int ldx, int M
   const float ir = exp2i(-er);
   if (lane == 0) rs[tok] = exp2i(er);
   if (lane < H / 32) {
-    uint32_t wd[4] = {0u, 0u, 0u, 0u}, sc = 0u;
+    for (int term = 0; term < terms; ++term) {
+      uint32_t wd[4] = {0u, 0u, 0u, 0u}, sc = 0u;
 #pragma unroll
-    for (int G = 0; G < 2; ++G) {
-      float y[16], gm = 0.f;
-#pragma unroll
-      for (int i = 0; i < 16; ++i) {
-        y[i] = v[8 * (i >> 2) + 4 * G + (i & 3)] * ir;
-        gm = fmaxf(gm, fabsf(y[i]));
-      }
-      // scale search: ue4m3 codes from about amax / 12 to amax / 5
-      const int c0 = static_cast<int>(ue4m3_code(gm * (1.f / 6.f)));
-      int best = c0;
-      float be = 3.4e38f;
-      for (int c = max(c0 - 8, 8); c <= min(c0 + 2, 126); ++c) {
-        const float s = ue4m3_val(c), is = rcp(s);
-        float err = 0.f;
+      for (int G = 0; G < 2; ++G) {
+        float y[16], gm = 0.f;
 #pragma unroll
         for (int i = 0; i < 16; ++i) {
-          const float a = fminf(fabsf(y[i]) * is, 6.f);
-          // nearest e2m1 value: step 0.5 below 2, 1 below 4, 2 above
+          y[i] = v[8 * (i >> 2) + 4 * G + (i & 3)] * (term == 0 ? ir : 1.f);
+          gm = fmaxf(gm, fabsf(y[i]));
+        }
+        // nearest e2m1 value of y / s, times s: step 0.5 below 2, 1 below 4, 2 above
+        auto round = [](float y, float s, float is) {
+          const float a = fminf(fabsf(y) * is, 6.f);
           const float st = a < 2.f ? 0.5f : (a < 4.f ? 1.f : 2.f);
           const float ist = a < 2.f ? 2.f : (a < 4.f ? 1.f : 0.5f);
-          const float d = fabsf(y[i]) - rintf(a * ist) * st * s;
-          err += d * d;
-        }
-        if (err < be) {
-          be = err;
-          best = c;
-        }
-      }
-      const float is = rcp(ue4m3_val(best));
-      sc |= static_cast<uint32_t>(best) << (8 * G);
-      // y index i = 4 r + (2 (q & 1) + o)
+          return rintf(a * ist) * st * s;
+        };
+        // scale: amax / 6; with a single term the best of the ue4m3 codes from about amax / 12 to amax / 5
+        const int c0 = static_cast<int>(ue4m3_code(gm * (1.f / 6.f)));
+        int best = c0;
+        float be = 3.4e38f;
+        for (int c = max(c0 - 8, 8); terms == 1 && c <= min(c0 + 2, 126); ++c) {
+          const float s = ue4m3_val(c), is = rcp(s);
+          float err = 0.f;
 #pragma unroll
-      for (int qq = 0; qq < 2; ++qq) {
-        const int o0 = 2 * qq, o1 = 2 * qq + 1;
-        wd[2 * G + qq] = e2m1x2(y[o0] * is, y[4 + o0] * is) | (e2m1x2(y[o1] * is, y[4 + o1] * is) << 8) |
-                         (e2m1x2(y[8 + o0] * is, y[12 + o0] * is) << 16) |
-                         (e2m1x2(y[8 + o1] * is, y[12 + o1] * is) << 24);
+          for (int i = 0; i < 16; ++i) {
+            const float d = fabsf(y[i]) - round(y[i], s, is);
+            err += d * d;
+          }
+          if (err < be) {
+            be = err;
+            best = c;
+          }
+        }
+        const float s = ue4m3_val(best), is = rcp(s);
+        sc |= static_cast<uint32_t>(best) << (8 * G);
+        // y index i = 4 r + (2 (q & 1) + o)
+#pragma unroll
+        for (int qq = 0; qq < 2; ++qq) {
+          const int o0 = 2 * qq, o1 = 2 * qq + 1;
+          wd[2 * G + qq] = e2m1x2(y[o0] * is, y[4 + o0] * is) | (e2m1x2(y[o1] * is, y[4 + o1] * is) << 8) |
+                           (e2m1x2(y[8 + o0] * is, y[12 + o0] * is) << 16) |
+                           (e2m1x2(y[8 + o1] * is, y[12 + o1] * is) << 24);
+        }
+#pragma unroll
+        for (int i = 0; i < 16; ++i) v[8 * (i >> 2) + 4 * G + (i & 3)] = y[i] - copysignf(round(y[i], s, is), y[i]);
       }
+      const size_t row = static_cast<size_t>(tok) * terms + term;
+      st16(xq + row * (H / 2) + 16 * lane, make_uint4(wd[0], wd[1], wd[2], wd[3]));
+      reinterpret_cast<uint16_t*>(xs)[row * 24 + lane] = static_cast<uint16_t>(sc);
     }
-    st16(xq + static_cast<size_t>(tok) * (H / 2) + 16 * lane, make_uint4(wd[0], wd[1], wd[2], wd[3]));
-    reinterpret_cast<uint16_t*>(xs)[static_cast<size_t>(tok) * 24 + lane] = static_cast<uint16_t>(sc);
   }
   if (zero != nullptr) {
     uint8_t* z = reinterpret_cast<uint8_t*>(zero + static_cast<size_t>(tok) * ldz) + 16 * lane;
@@ -299,15 +315,18 @@ struct Args {
   uint32_t base1, base2;  // E8M0 byte of ue4m3 exponent field 0, per layer (W1, W2)
   float gu_mul, out_mul;  // gu -> argument of tanh; h code units -> output
   float h_top, h_top6;    // clamp^2 in h units, and a sixth of it
+  uint32_t zero;          // 0, see cp_addr
   int keep_h;             // h scratch: L2 evict_last
   int pf1, pf2;           // L2 prefetch distance in chunks (phase 1: the expert's first block only)
 };
 
-template <int RED>
+template <int RED, int XT>
 __global__ void __launch_bounds__(NT, 1) fpf7_kernel(const __grid_constant__ Args a) {
   extern __shared__ __align__(128) uint8_t smem_buf[];
-  uint8_t* const xc = smem_buf;             // [BM][LDX] x codes
-  uint8_t* const xsm = smem_buf + BM * LDX; // [BM][48] x scales
+  constexpr int RP = RING1<XT>;
+  static_assert(RP >= 2 && PPC % RP == 0, "layout");
+  uint8_t* const xc = smem_buf;                  // [XT][BM][LDX] x codes
+  uint8_t* const xsm = smem_buf + XT * BM * LDX; // [XT][BM][48] x scales
   Misc& ms = *reinterpret_cast<Misc*>(smem_buf + ALL);
   const int blk = blockIdx.x;
   if (blk * BM >= *a.ntp) return;
@@ -350,13 +369,13 @@ __global__ void __launch_bounds__(NT, 1) fpf7_kernel(const __grid_constant__ Arg
     ms.rs[tid] = a.rs[sl / a.topk] * a.gu_mul;
     ms.tw[tid] = a.out_mul * (RED ? a.tw[sl] : 1.f);
   }
-  for (int i = tid; i < 16 * nmt * 27; i += NT) {
-    const int r = i / 27, s = i - r * 27;
-    const size_t tok = ms.rows[r < nr ? r : 0] / a.topk;
+  for (int i = tid; i < XT * 16 * nmt * 27; i += NT) {
+    const int t = i / (16 * nmt * 27), r = i / 27 - t * 16 * nmt, s = i % 27;
+    const size_t row = static_cast<size_t>(ms.rows[r < nr ? r : 0] / a.topk) * XT + t;
     if (s < 24)
-      cp16(xc + r * LDX + 16 * s, a.xq + tok * (H / 2) + 16 * s);
+      cp16(cp_addr(xc + (t * BM + r) * LDX + 16 * s, a.zero), a.xq + row * (H / 2) + 16 * s);
     else
-      cp16(xsm + r * 48 + 16 * (s - 24), a.xs + tok * 48 + 16 * (s - 24));
+      cp16(cp_addr(xsm + (t * BM + r) * 48 + 16 * (s - 24), a.zero), a.xs + row * 48 + 16 * (s - 24));
   }
   cp_wait_all();
   __syncthreads();
@@ -369,22 +388,24 @@ __global__ void __launch_bounds__(NT, 1) fpf7_kernel(const __grid_constant__ Arg
   // chunk group g1 (chunks g1, g1 + 8, ...), 32-n half nh, all rows
   {
     const int nh = warp & 1, g1 = warp >> 1;
-    uint8_t* const ring = smem_buf + XBYTES + g1 * RP * P1;
+    uint8_t* const ring = smem_buf + XT * XBYTES + g1 * RP * P1;
     const uint8_t* xl = xc + (lane & 15) * LDX + 16 * (lane >> 4);
     const uint8_t* xsl = xsm + (g + 8 * (q & 1)) * 48;
     const uint8_t* w1e = a.w1 + static_cast<size_t>(e) * (48 * 32768);
     const uint8_t* s1e = a.s1 + static_cast<size_t>(e) * (24 * 4096);
     unsigned long long *full = ms.full1 + g1 * RP, *empty = ms.empty1 + g1 * RP;
+    const uint32_t ring_w = cp_addr(ring + 1024 * nh + 16 * lane, a.zero);
+    const uint32_t ring_s = cp_addr(ring + 512 * PS + 64 * nh + 16 * lane, a.zero);
     // half of a piece (the group's two warps load it together); w and sc point at the piece, par: phase of its slot
     auto load = [&](int slot, const uint8_t* w, const uint8_t* sc, uint32_t par, bool pf) {
       mbar_wait(empty + slot, par ^ 1u);
-      uint8_t* dst = ring + slot * P1;
+      const uint32_t dst = ring_w + slot * P1;
 #pragma unroll
       for (int j = 0; j < PS / 2; ++j) {
-        cp16(dst + 512 * j + 1024 * nh + 16 * lane, w + 32768 * j);
+        cp16(dst + 512 * j, w + 32768 * j);
         if (pf) pf_l2(w + 32768 * j + 512 * a.pf1);
       }
-      cp16_if(lane < 4, dst + 512 * PS + 64 * nh + 16 * lane, sc);
+      cp16_if(lane < 4, ring_s + slot * P1, sc);
       cp_arrive_noinc(full + slot);
     };
     const uint8_t* w = w1e + 512 * g1 + 65536 * nh + 16 * lane;
@@ -395,7 +416,7 @@ __global__ void __launch_bounds__(NT, 1) fpf7_kernel(const __grid_constant__ Arg
 #pragma unroll 1
     for (int cc = 0; cc < NCH / NG; ++cc) {
       const int c = cc * NG + g1;
-      const uint32_t odd = cc & 1;
+      const uint32_t odd = cc & (PPC / RP) & 1;  // slot phase at the start of the chunk
       float d[4][4][4];
 #pragma unroll
       for (int m = 0; m < 4; ++m)
@@ -425,11 +446,14 @@ __global__ void __launch_bounds__(NT, 1) fpf7_kernel(const __grid_constant__ Arg
 #pragma unroll
         for (int m = 0; m < 4; ++m) {
           if (m >= nmt) break;
-          uint32_t af[4];
-          ldsm_x4(af, xl + 16 * m * LDX + 32 * p);
-          const uint32_t sa = *reinterpret_cast<const uint32_t*>(xsl + 16 * m * 48 + 4 * p);
 #pragma unroll
-          for (int tt = 0; tt < 4; ++tt) mma_nv4(d[m][tt], af, b[tt][0], b[tt][1], sa, sf[tt]);
+          for (int xt = 0; xt < XT; ++xt) {
+            uint32_t af[4];
+            ldsm_x4(af, xl + (xt * BM + 16 * m) * LDX + 32 * p);
+            const uint32_t sa = *reinterpret_cast<const uint32_t*>(xsl + (xt * BM + 16 * m) * 48 + 4 * p);
+#pragma unroll
+            for (int tt = 0; tt < 4; ++tt) mma_nv4(d[m][tt], af, b[tt][0], b[tt][1], sa, sf[tt]);
+          }
         }
         __syncwarp();
         if (lane == 0) mbar_arrive(empty + slot);
@@ -499,17 +523,19 @@ __global__ void __launch_bounds__(NT, 1) fpf7_kernel(const __grid_constant__ Arg
       uint8_t* dst = ring + slot * P2;
       if (alive(c)) {
         const uint8_t* w = src(u);
+        const uint32_t d = cp_addr(dst + LD2 * row + 16 * NCH2 * ch, a.zero);
 #pragma unroll
-        for (int j = 0; j < NCH2; ++j) cp16(dst + LD2 * row + 16 * (NCH2 * ch + j), w + 16 * j);
+        for (int j = 0; j < NCH2; ++j) cp16(d + 16 * j, w + 16 * j);
       }
       // scales of k32 group hk: 16 NCH2 bytes of the low-nibble columns, then of the high ones
       if (lane < 2 * NCH2) {
         const int hi = lane >= NCH2 ? 1 : 0;
-        cp16(dst + 64 * LD2 + CB * (2 * hk + hi) + 16 * (NCH2 * ch + lane - hi * NCH2),
-            s2e + (2 * c + hk) * 768 + CB * ps + 16 * NCH2 * ch + 384 * hi + 16 * (lane - hi * NCH2));
+        cp16(cp_addr(dst + 64 * LD2 + CB * (2 * hk + hi) + 16 * (NCH2 * ch + lane - hi * NCH2), a.zero),
+             s2e + (2 * c + hk) * 768 + CB * ps + 16 * NCH2 * ch + 384 * hi + 16 * (lane - hi * NCH2));
       }
-      cp16(dst + PH + 32 * (32 * ch + lane) + 16 * hk, hm.code[c][hk][32 * ch + lane], ph);
-      if (warp == NMW && lane < BM / 4) cp16(dst + PH + BM * 32 + 16 * lane, hm.scale[c][4 * lane], ph);
+      cp16(cp_addr(dst + PH + 32 * (32 * ch + lane) + 16 * hk, a.zero), hm.code[c][hk][32 * ch + lane], ph);
+      if (warp == NMW && lane < BM / 4)
+        cp16(cp_addr(dst + PH + BM * 32 + 16 * lane, a.zero), hm.scale[c][4 * lane], ph);
       cp_arrive_noinc(&ms.full2[slot]);
       if (a.pf2 > 0 && u + a.pf2 < NU && alive((u + a.pf2) % NCH)) {
         const uint8_t* w = src(u + a.pf2);
@@ -599,16 +625,16 @@ __global__ void __launch_bounds__(NT, 1) fpf7_kernel(const __grid_constant__ Arg
   if (warp == 0 && lane == 0) atomicExch(a.lock + ms.slot, 0);
 }
 
-template <int RED>
+template <int RED, int XT>
 int launch_t(const Args& a, int nblocks, cudaStream_t st) {
   static bool attr = false;
   if (!attr) {
-    if (cudaFuncSetAttribute(fpf7_kernel<RED>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) !=
+    if (cudaFuncSetAttribute(fpf7_kernel<RED, XT>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) !=
         cudaSuccess)
       return 3;
     attr = true;
   }
-  fpf7_kernel<RED><<<nblocks, NT, SMEM_MAX, st>>>(a);
+  fpf7_kernel<RED, XT><<<nblocks, NT, SMEM_MAX, st>>>(a);
   return cudaGetLastError() == cudaSuccess ? 0 : 4;
 }
 
@@ -625,18 +651,20 @@ int fpf7_bm() { return BM; }  // slots per align block
 // size of the scratch buffer for a device with nslots SMs; the caller clears it once
 long long fpf7_scratch_bytes(int nslots) { return lock_bytes(nslots) + static_cast<size_t>(nslots) * sizeof(HMem); }
 
-// x [M, 768] BF16 -> xq [M, 384], xs [M, 48], rs [M] fp32; zero: optional [M, 768] BF16 buffer to clear (the target of
-// the atomics)
-int fpf7_xprep(const void* x, int ldx, int M, void* xq, void* xs, void* rs, void* zero, int ldz, void* stream) {
+// x [M, 768] BF16 -> xq [M, terms, 384], xs [M, terms, 48], rs [M] fp32; zero: optional [M, 768] BF16 buffer to
+// clear (the target of the atomics)
+int fpf7_xprep(const void* x, int ldx, int M, int terms, void* xq, void* xs, void* rs, void* zero, int ldz,
+               void* stream) {
   if (M <= 0) return 0;
   if (ldx % 8 != 0 || ldz % 8 != 0) return 1;
   xprep_kernel<<<(M + 3) / 4, 128, 0, static_cast<cudaStream_t>(stream)>>>(
       static_cast<const __nv_bfloat16*>(x), ldx, M, static_cast<uint8_t*>(xq), static_cast<uint8_t*>(xs),
-      static_cast<float*>(rs), static_cast<__nv_bfloat16*>(zero), ldz);
+      static_cast<float*>(rs), static_cast<__nv_bfloat16*>(zero), ldz, terms);
   return cudaGetLastError() == cudaSuccess ? 0 : 4;
 }
 
-// variant: bit 0 = atomics into [tokens, 768] (else [slots, 768]); bit 1 = keep the h scratch in L2 (evict_last).
+// variant: bit 0 = atomics into [tokens, 768] (else [slots, 768]); bit 1 = keep the h scratch in L2 (evict_last);
+// bit 2 = x in two terms (as given to fpf7_xprep).
 // smax1 / smax2: largest E8M0 byte of the layer's W1 / W2 scales (<= 127). nblocks: size of expert_ids.
 int fpf7_launch(int variant, const void* xq, const void* xs, const void* rs, int topk, const void* sorted_ids,
                 const void* expert_ids, const void* ntp, const void* W1, const void* S1, const void* W2,
@@ -676,9 +704,11 @@ int fpf7_launch(int variant, const void* xq, const void* xs, const void* rs, int
   while (clamp * clamp / 6.f * p2(sh) > 448.f) --sh;
   a.h_top = clamp * clamp * p2(sh);
   a.h_top6 = a.h_top / 6.f;
+  a.zero = 0;
   a.out_mul = p2(static_cast<int>(a.base2) - 120) / p2(sh);
   cudaStream_t st = static_cast<cudaStream_t>(stream);
-  return (variant & 1) ? launch_t<1>(a, nblocks, st) : launch_t<0>(a, nblocks, st);
+  if (variant & 4) return (variant & 1) ? launch_t<1, 2>(a, nblocks, st) : launch_t<0, 2>(a, nblocks, st);
+  return (variant & 1) ? launch_t<1, 1>(a, nblocks, st) : launch_t<0, 1>(a, nblocks, st);
 }
 
 }  // extern "C"

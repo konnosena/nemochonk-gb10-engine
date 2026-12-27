@@ -8,8 +8,8 @@
 
 Needs ~2.5 GB of GPU memory and no checkpoint. Times are GPU times of the whole step after the slot sort (x
 quantization + kernel + top-k sum), median of --reps. err is the relative Frobenius error of the summed output
-against FP32 activations. A v7 variant is slots | atomic, optionally +keep (activation scratch evict_last in L2) and
-+pfA:B (L2 prefetch A chunks ahead for W13, B for W2).
+against FP32 activations. A v7 variant is slots | atomic, then any of +x2 (x in two NVFP4 terms), +keep (activation
+scratch evict_last in L2) and +pfA:B (L2 prefetch A chunks ahead for W13, B for W2).
 """
 
 import argparse
@@ -31,15 +31,16 @@ from vllm.model_executor.layers.fused_moe.moe_align_block_size import moe_align_
 from vllm.model_executor.layers.fused_moe.moe_fused_mul_sum import moe_fused_mul_sum  # noqa: E402
 from vllm.models.mistral.mistral_large5.nvidia import sparse_w2 as sw2  # noqa: E402
 
-DEFAULT = ["slots", "slots+keep", "slots+pf2:2", "atomic", "atomic+keep", "atomic+pf4:0", "atomic+pf0:4"]
+DEFAULT = ["slots", "atomic", "atomic+keep", "atomic+pf2:2"]
+DEFAULT += [s.replace("slots", "slots+x2").replace("atomic", "atomic+x2") for s in DEFAULT]
 
 
 def parse(spec):
     base, *mods = spec.split("+")
     variant, pf = {"slots": 0, "atomic": 1}[base], (0, 0)
     for m in mods:
-        if m == "keep":
-            variant |= 2
+        if m in ("keep", "x2"):
+            variant |= {"keep": 2, "x2": 4}[m]
         else:
             pf = tuple(int(v) for v in m.removeprefix("pf").split(":"))
     return variant, pf

@@ -1121,7 +1121,9 @@ def gdp_wy_prefill(
         qd, kd, vd = H * K, H * NH * K, H * NH * V
         es = q.element_size()
         assert cw.stride(1) == 1 and cw.shape[1] == 4 and cw.shape[0] == qd + kd + vd
-        assert q.stride(0) == k.stride(0) == v.stride(0) and q.stride(-1) == k.stride(-1) == v.stride(-1) == 1
+        # One row has no meaningful row stride.
+        assert T == 1 or q.stride(0) == k.stride(0) == v.stride(0)
+        assert q.stride(-1) == k.stride(-1) == v.stride(-1) == 1
         assert k.data_ptr() == q.data_ptr() + qd * es and v.data_ptr() == k.data_ptr() + kd * es
         post = torch.empty((T, qd + kd + vd), device=q.device, dtype=q.dtype)
         q = post[:, :qd].view(T, H, K)

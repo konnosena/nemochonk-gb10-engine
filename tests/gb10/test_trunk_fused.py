@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright 2026 NemoChonk GB10 contributors
 """The fused prefill-trunk kernels (csrc_gb10/tpf) against the passes they replace.
 
-Needs a family-120 GPU and the library built for it (SM_ARCHS="121a 120a" csrc_gb10/build.sh tpf).
+Needs a family-120 GPU and the library built for it (ARCH=120a csrc_gb10/build.sh tpf wyp wyr).
 """
 
 import pytest
@@ -174,3 +174,44 @@ def decode_fp4(x: tuple) -> torch.Tensor:
     lut = torch.tensor(trunk_mx8._E2M1, device=q.device)
     scale = s.view(torch.float8_e4m3fn).float().repeat_interleave(16, -1)
     return torch.cat([lut, -lut])[codes] * scale * ts
+
+
+def test_gdp_input_matches_conv_and_norm_of_the_gemm(monkeypatch):
+    """Projection, causal conv from the sequences' states, SiLU and q / k norms, against the same steps in FP32."""
+    monkeypatch.setattr(trunk_mx8, "TUNE", True)
+    lengths, slots, resumed = [1, 2, 130, 56, 200], [4, 0, 2, 5, 1], [1, 0, 1, 0, 1]
+    checkpoints = [0, 0, 128, 3, 64]  # rows before it, 0: none
+    nqk, nqkv, n = 512, 640, 768
+    assert sum(lengths) == ROWS
+    humming, twin = twins(n, HIDDEN, True, seed=1)
+    x = quantized(rand(ROWS, HIDDEN, seed=2), True)
+    states, filters = rand(6, nqkv, 3, seed=3, scale=20), rand(nqkv, 4, seed=4, scale=0.5)
+    starts = torch.tensor([0, *lengths]).cumsum(0).tolist()
+    ints = [torch.tensor(v, dtype=torch.int32, device="cuda") for v in (slots, starts, checkpoints)]
+    has = torch.tensor(resumed, dtype=torch.uint8, device="cuda")
+    out = torch.empty(ROWS, n, dtype=torch.bfloat16, device="cuda")
+    tail, before_checkpoint = (out.new_zeros(len(lengths), 3, nqkv) for _ in range(2))
+    rc = trunk_fused._lib().tpf_gemm_gdp(
+        *twin.args(ROWS, *x), out.data_ptr(), n, nqk, nqkv, filters.data_ptr(), 4, states.data_ptr(), *states.stride(),
+        ints[0].data_ptr(), has.data_ptr(), ints[1].data_ptr(), len(lengths), ints[2].data_ptr(), tail.data_ptr(),
+        before_checkpoint.data_ptr(), 1e-6, trunk_fused._stream(out),
+    )  # fmt: skip
+    assert rc == 0
+
+    raw = humming.run_q(*x)
+    assert torch.equal(out[:, nqkv:], raw[:, nqkv:])
+    row_bytes = out.view(torch.uint8)
+    values = row_bytes[:, :nqk].view(torch.int8).float().view(ROWS, -1, 128)
+    qk = (values * row_bytes[:, nqk : nqk + nqk // 32].contiguous().view(torch.float32)[..., None]).flatten(1)
+    for i, (a, b) in enumerate(zip(starts, starts[1:])):
+        history = states[slots[i]].T if resumed[i] else torch.zeros_like(states[0].T)
+        rows = torch.cat([history, raw[a:b, :nqkv]]).float()
+        y = torch.nn.functional.silu((rows.unfold(0, 4, 1) * filters.float()).sum(-1))
+        want = y[:, :nqk].view(b - a, -1, 128)
+        want = (want / (want.square().sum(-1, keepdim=True) + 1e-6).sqrt()).flatten(1)
+        assert (qk[a:b] - want).norm() < 0.01 * want.norm(), f"q / k of sequence {i}"
+        assert (out[a:b, nqk:nqkv].float() - y[:, nqk:]).norm() < 0.005 * y[:, nqk:].norm(), f"v of sequence {i}"
+        kept = min(b - a, 3)
+        assert torch.equal(tail[i, 3 - kept :], raw[b - kept : b, :nqkv])
+        if c := checkpoints[i]:
+            assert torch.equal(before_checkpoint[i], raw[a + c - 3 : a + c, :nqkv])

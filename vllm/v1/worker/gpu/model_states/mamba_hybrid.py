@@ -22,7 +22,11 @@ from vllm.v1.attention.backends.short_conv_attn import (
 )
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.spec_decode.copy_drafts import MAX_COPY_BATCH, assign_overflow_rows
+from vllm.v1.spec_decode.copy_drafts import (
+    MAX_COPY_BATCH,
+    MAX_COPY_REQS,
+    assign_overflow_rows,
+)
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -326,8 +330,8 @@ class MambaHybridModelState(DefaultModelState):
             # adaptive rewrites num_scheduled_tokens to an even split, so that
             # equality rarely holds and would demote every verify row to decode.
             max_window = self.num_speculative_tokens + 1
-            if self._overflow is not None and input_batch.num_reqs > MAX_COPY_BATCH:
-                # Only the dummy batches of CUDA graph captures have longer rows.
+            if input_batch.num_draft_tokens_per_req is None:
+                # Longer rows are those of a dummy batch for a CUDA graph capture.
                 max_window = self._num_state_slots
             is_decode = (
                 ~is_prefilling_np
@@ -425,6 +429,7 @@ class MambaHybridModelState(DefaultModelState):
         if max_window <= self._num_state_slots:
             return
         assert is_window.sum() <= MAX_COPY_BATCH
+        assert (window_lens > self._num_state_slots).sum() <= MAX_COPY_REQS
         conv_rows = np.cumsum(is_window) * is_window
         parts = np.full(len(window_lens), -1)
         parts[is_window] = assign_overflow_rows(

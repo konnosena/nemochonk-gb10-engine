@@ -809,6 +809,37 @@ def _fidx_topk_prefill(
     return True
 
 
+def fused_topk_takes_step(
+    k_cache_prefix: str, q: torch.Tensor, topk_tokens: int, topk_indices_buffer: torch.Tensor
+) -> bool:
+    """Whether sparse_attn_indexer selects the top-k for all of q [rows, heads, 128] with the fused kernels. They read the
+    real heads only and write every entry of a row, so the caller needs neither padded heads nor a cleared buffer."""
+    if (
+        not _IDX_FUSED
+        or q.shape[1:] != (_IDX_FUSED_HEADS, 128)
+        or torch.compiler.is_compiling()
+        or torch.cuda.is_current_stream_capturing()
+        or topk_indices_buffer.shape[1] != topk_tokens
+        or _fidx_lib() is None
+        or mqa_logits_use_mx_scales()
+    ):
+        return False
+    metadata = get_forward_context().attn_metadata
+    md = metadata.get(k_cache_prefix) if isinstance(metadata, dict) else None
+    if not isinstance(md, DeepseekV32IndexerMetadata) or md.num_decodes or md.prefill is None:
+        return False
+    end = 0
+    for chunk in md.prefill.chunks:
+        if (
+            chunk.token_start != end
+            or chunk.token_end - end < _IDX_FUSED_MIN_ROWS
+            or chunk.pcp_deinterleave_idx is not None
+        ):
+            return False
+        end = chunk.token_end
+    return end == q.shape[0] and md.prefill.shardq_gather_indices is None
+
+
 @eager_break_during_capture
 def sparse_attn_indexer(
     hidden_states: torch.Tensor,

@@ -421,6 +421,7 @@ def _gdp_applies(gdp, metadata, rows: int) -> bool:
         and ssm_state.stride(3) == 1
         and ssm_state.stride(2) == 128
         and metadata.prefill_state_indices.dtype == torch.int32
+        and metadata.prefill_state_indices.is_contiguous()
         and metadata.prefill_query_start_loc.dtype == torch.int32
     )
 

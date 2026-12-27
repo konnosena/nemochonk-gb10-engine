@@ -46,8 +46,9 @@ MAXBATCHED=12288
 GMU=0.88                                         # do not raise: start-up can run out of memory
 # draft tokens per step by number of running requests: 1 -> K=2, 2-12 -> K=1, >= 13 -> no drafting
 SPEC_CFG='{"method":"mtp","num_speculative_tokens":2,"num_speculative_tokens_per_batch_size":[[1,1,2],[2,12,1],[13,1024,0]]}'
-# The same MTP depths, and 7 tokens copied from the request's own prompt and output when its last 12 occurred there before.
-COPY_CFG='{"method":"mtp","num_speculative_tokens":7,"copy_min_match":12,"num_speculative_tokens_per_batch_size":[[1,1,2],[2,12,1],[13,1024,0]]}'
+# The same MTP depths, and up to 31 tokens (15 with several requests) copied from the request's own prompt and output when
+# its last 12 occurred there before, or its last 8 in the prompt.
+COPY_CFG='{"method":"mtp","num_speculative_tokens":31,"copy_min_match":12,"num_speculative_tokens_per_batch_size":[[1,1,2],[2,12,1],[13,1024,0]]}'
 # DFlash2 proposes DFLASH_K tokens in one pass; adaptive verification picks how many of them the target checks. Every
 # request holds a recurrent state per draft token, hence fewer requests. The drafter is trained to match the target's
 # T=1 distribution, so sampled requests also sample their drafts. The target and the drafter have different config and

@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright 2026 NemoChonk GB10 contributors
 """The fused prefill-trunk kernels (csrc_gb10/tpf) against the passes they replace.
 
-Needs a family-120 GPU and the library built for it (ARCH=120a csrc_gb10/build.sh tpf wyp wyr).
+Needs a family-120 GPU and the libraries built for it (ARCH=120a csrc_gb10/build.sh tpf wyp wyr wyf).
 """
+
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -18,6 +20,11 @@ pytestmark = pytest.mark.skipif(
 
 HIDDEN = 3072
 ROWS = 1157  # enough for the fused passes, not a multiple of any tile
+
+
+@pytest.fixture(autouse=True)
+def min_tokens(monkeypatch):
+    monkeypatch.setattr(trunk_fused, "MIN_TOKENS", 385)  # below ROWS, or wide_hq takes the Triton path
 
 
 def rand(*shape, seed: int, scale: float = 1.0, dtype=torch.bfloat16) -> torch.Tensor:
@@ -266,3 +273,62 @@ def test_gdp_input_matches_conv_and_norm_of_the_gemm():
         assert torch.equal(tail[i, 3 - kept :], raw[b - kept : b, :nqkv])
         if c := checkpoints[i]:
             assert torch.equal(before_checkpoint[i], raw[a + c - 3 : a + c, :nqkv])
+
+
+def test_gdp_prefill_kernels_match_the_delta_rule(monkeypatch):
+    """Prep + recurrence, and the one kernel in their place, against the per-step rule in FP64."""
+    lengths, slots, resumed = [1, 2, 130, 56, 200], [4, 0, 2, 5, 1], [1, 0, 1, 0, 1]
+    offsets, heads = [0, 0, 128, 0, 64], 2
+    nqk, nqkv = heads * 512, heads * 704
+    rows = torch.zeros(ROWS, nqkv, dtype=torch.bfloat16, device="cuda")
+    unit = torch.nn.functional.normalize(rand(ROWS, 4 * heads, 128, seed=1).float(), dim=-1)
+    step = unit.abs().amax(-1, keepdim=True) / 127
+    values = (unit / step).round()
+    rows.view(torch.int8)[:, :nqk] = values.flatten(1).to(torch.int8)
+    rows[:, nqk // 2 : nqk // 2 + 8 * heads].copy_(step[..., 0].contiguous().view(torch.bfloat16))
+    rows[:, nqk:] = rand(ROWS, nqkv - nqk, seed=2)
+    qk, v = (values * step).double(), rows[:, nqk:].double().view(ROWS, heads, 3, 64)
+    logits = rand(ROWS, 4 * heads, seed=3, scale=0.3)
+    decay, beta = logits[:, :heads], logits[:, heads:].reshape(ROWS, heads, 3)
+    a_log, dt_bias = torch.linspace(0, 2, heads, device="cuda"), torch.linspace(-3, -1, heads, device="cuda")
+    states = rand(6, heads, 64, 128, seed=7, dtype=torch.float32) / 20
+    starts = torch.tensor([0, *lengths]).cumsum(0).tolist()
+    ints = [torch.tensor(x, dtype=torch.int32, device="cuda") for x in (slots, starts, offsets)]
+    metadata = SimpleNamespace(
+        num_prefills=len(lengths), prefill_state_indices=ints[0], prefill_query_start_loc=ints[1],
+        prefill_has_initial_state=torch.tensor(resumed, dtype=torch.bool, device="cuda"),
+        checkpoint=SimpleNamespace(offsets=offsets, checkpoint_offsets=ints[2]),
+    )  # fmt: skip
+
+    want, want_state, want_checkpoint = torch.empty(ROWS, heads, 64).double().cuda(), states.double(), {}
+    gate = (-a_log.double().exp() * torch.nn.functional.softplus(decay.double() + dt_bias)).clamp(min=-2.0).exp()
+    for i, (a, b) in enumerate(zip(starts, starts[1:])):
+        s = want_state[slots[i]] * resumed[i]
+        for t in range(a, b):
+            s = s * gate[t, :, None, None]
+            for j in range(3):
+                k = qk[t, heads + 3 * torch.arange(heads) + j]
+                error = v[t, :, j] - (s @ k[..., None])[..., 0]
+                s = s + beta[t, :, j].double().sigmoid()[:, None, None] * error[..., None] * k[:, None]
+            want[t] = (s @ qk[t, :heads, :, None])[..., 0] * 128**-0.5
+            if t + 1 - a == offsets[i]:
+                want_checkpoint[i] = s
+        want_state[slots[i]] = s
+
+    errors = []
+    for one_kernel in (False, True):
+        monkeypatch.setattr(trunk_fused, "GDP_WY", one_kernel)
+        pool, exported, out = states.clone(), {}, rows.new_empty(ROWS, heads, 64)
+        gdp = SimpleNamespace(
+            q_dim=heads * 128, k_dim=heads * 384, v_dim=heads * 192, head_k_dim=128, num_householder=3,
+            local_v_heads=heads, A_log=a_log, dt_bias=dt_bias, decay_lower_bound=-2.0, kv_cache=(None, pool),
+            _conv_state_and_weight=lambda: (rows.new_zeros(6, nqkv, 3), None), _exports_checkpoints=True,
+            _checkpoint_exporter=SimpleNamespace(export=lambda _, **kw: exported.update(kw)),  # noqa: B023
+        )  # fmt: skip
+        tail = rows.new_zeros(len(lengths), 3, nqkv)
+        trunk_fused.gdp_prefill(gdp, metadata, trunk_fused.FusedRows(rows, tail, None, None), decay, beta, out)
+        got = [out, pool, *(exported["recurrent_checkpoint"][i] for i in want_checkpoint)]
+        exact = [want, want_state, *want_checkpoint.values()]
+        errors.append([float((x.double() - y).norm() / y.norm()) for x, y in zip(got, exact, strict=True)])
+    for old, new in zip(*errors, strict=True):
+        assert old < 0.01 and new < 1.1 * old, errors

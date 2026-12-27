@@ -1800,7 +1800,11 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 # branch must describe that upper bound rather than the dummy
                 # partition. Device per-request lengths still select the live
                 # rows at replay.
-                max_decode_len = next_n
+                max_decode_len = (
+                    next_n
+                    if self.use_adaptive_verification
+                    else common_attn_metadata.max_query_len
+                )
                 write_is_uniform = False
             # The kernel sees max_decode_len Q rows, not the configured next_n,
             # so legality is per-step: on SM90 a uniformly 3-deep batch has no

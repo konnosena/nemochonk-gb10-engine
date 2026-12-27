@@ -603,7 +603,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 logprobs_mode=self.model_config.logprobs_mode,
             )
             self.structured_outputs_worker = StructuredOutputsWorker(
-                vocab_size=self.vocab_size, mask_stride=self.decode_query_len
+                vocab_size=self.vocab_size
             )
 
         if self.is_pooling_model and self.is_last_pp_rank:
@@ -2549,6 +2549,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     draft_tokens,
                     self.req_states.all_token_ids.gpu,
                     self.req_states.total_len.gpu,
+                    self.req_states.prompt_len.gpu,
                     input_batch.idx_mapping,
                     num_sampled,
                     int(input_batch.seq_lens_cpu_upper_bound.max()) + 1,
@@ -2563,8 +2564,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Spec-decode and diffusion LLMs both use draft tokens but the latter does
             # not have a speculator (i.e. self.speculator is None)
             draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
+            # The grammar masks also need the copies past the drafter's depth.
+            num_drafts = num_spec_tokens if self.copy_drafter is None else None
             self.draft_tokens_handler.set_draft_tokens(
-                input_batch, draft_tokens[:, :num_spec_tokens]
+                input_batch, draft_tokens[:, :num_drafts]
             )
             # Drafts aren't used when none were proposed this step (e.g. skip_drafts).
             if self.pp_handler is not None and num_spec_tokens > 0:

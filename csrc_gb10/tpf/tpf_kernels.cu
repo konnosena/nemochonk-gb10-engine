@@ -54,7 +54,7 @@ int launch(const Operands& p, int rows, int N, const Epi& epi, void* stream) {
     sms = num_sms();
     attr = true;
   }
-  if (p.kb0 % (SB * GS<FP4>) != 0 || p.KB % (SB * NST) != 0 || N % 8 != 0) return 1;
+  if (p.kb0 % (SB * GS<FP4>) != 0 || p.KB % SB != 0 || N % 8 != 0) return 1;
   constexpr int STEP = BM - Epi::HALO;
   const int row_bytes = p.KB + p.KB / (FP4 ? 8 : 32);
   const TileOrder order{(rows + STEP - 1) / STEP, (N + BN - 1) / BN, max(1, A_CHUNK / (STEP * row_bytes))};

@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified in 2026 by NemoChonk GB10 contributors for NVIDIA GB10 serving; see NOTICE.
+
+import os
 
 import torch
 import torch.nn.functional as F
@@ -8,9 +11,16 @@ from torch import nn
 from vllm.compilation.backends import set_model_tag
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
-from vllm.model_executor.layers.linear import ReplicatedLinear
-from vllm.model_executor.layers.logits_processor import LogitsProcessor
-from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+from vllm.model_executor.layers.linear import (
+    LinearBase,
+    ReplicatedLinear,
+    UnquantizedLinearMethod,
+)
+from vllm.model_executor.layers.logits_processor import LogitsProcessor, _topk
+from vllm.model_executor.layers.quantization.base_config import (
+    QuantizationConfig,
+    QuantizeMethodBase,
+)
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
@@ -21,6 +31,44 @@ from .qwen3_dflash import (
     DFlashQwen3Model,
 )
 from .utils import maybe_prefix
+
+_INT4 = os.environ.get("VLLM_DFLASH_INT4", "0") == "1"
+
+
+class _Int4DraftConfig(QuantizationConfig):
+    """Quantizes a BF16 drafter's MLP and attention output projections to INT4 at
+    load. The QKV projection stays BF16: its K/V rows are read as raw weights."""
+
+    def get_name(self) -> str:  # type: ignore[override]
+        return "dflash_int4"
+
+    def get_supported_act_dtypes(self) -> list[torch.dtype]:
+        return [torch.bfloat16]
+
+    @classmethod
+    def get_min_capability(cls) -> int:
+        return 0
+
+    @staticmethod
+    def get_config_filenames() -> list[str]:
+        return []
+
+    @classmethod
+    def from_config(cls, config: dict) -> "_Int4DraftConfig":
+        return cls()
+
+    def get_quant_method(
+        self, layer: nn.Module, prefix: str
+    ) -> QuantizeMethodBase | None:
+        from vllm.model_executor.layers.quantization.online.int4 import (
+            Int4PerGroup32AsymLMHeadMethod,
+        )
+
+        if not isinstance(layer, LinearBase):
+            return None
+        if prefix.endswith((".gate_up_proj", ".down_proj", ".o_proj")):
+            return Int4PerGroup32AsymLMHeadMethod()
+        return UnquantizedLinearMethod()
 
 
 @triton.jit
@@ -238,6 +286,8 @@ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ) -> None:
+        if _INT4 and quant_config is None:
+            quant_config = _Int4DraftConfig()
         super().__init__(
             vllm_config,
             config=config,
@@ -563,10 +613,19 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
             scale=float(draft_config.get("output_multiplier", 1.0)),
             soft_cap=softcap if softcap > 0 else None,
         )
+        # A head over fewer tokens and the token id of each of its rows, set by
+        # DFlash2Speculator to draft with instead of the LM head.
+        self.reduced_head: tuple[nn.Module, torch.Tensor] | None = None
 
     def compute_candidates(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.reduced_head is not None:
+            head, token_ids = self.reduced_head
+            values, rows = _topk(
+                head(hidden_states)[0], self.model.candidate_selector.top_k
+            )
+            return token_ids[rows], values.float()
         return self.candidate_logits_processor.get_top_k_tokens(
             self.lm_head, hidden_states, self.model.candidate_selector.top_k
         )

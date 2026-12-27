@@ -1,9 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Modified in 2026 by NemoChonk GB10 contributors for NVIDIA GB10 serving; see NOTICE.
+"""DFlash2 speculator: DFlash with a pairwise candidate selector.
 
+Environment flags, off by default (see also the dflash speculator's).
+
+VLLM_DFLASH_INT4=1
+    Quantize a BF16 drafter's MLP and attention output projections to INT4 at
+    load (three fifths less weight to read per drafting pass).
+VLLM_DFLASH_DRAFT_VOCAB=1
+    Pick the candidates with the target's reduced draft-vocabulary head
+    (`logits_int4_draft`, from VLLM_ML5_DRAFT_VOCAB) instead of its LM head.
+    Tokens outside that vocabulary are never drafted; outputs stay exact.
+"""
+
+import os
 from typing import Any
 
 import torch
+import torch.nn as nn
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
@@ -14,6 +29,8 @@ from vllm.v1.worker.gpu.spec_decode.draft_logits import (
     DraftLogitsCache,
     draft_logits_row,
 )
+
+_DRAFT_VOCAB = os.environ.get("VLLM_DFLASH_DRAFT_VOCAB", "0") == "1"
 
 
 @triton.jit
@@ -204,6 +221,27 @@ class DFlash2Speculator(DFlashSpeculator):
         self.candidate_sampler = CandidateSampler(
             self.max_num_reqs, self.num_speculative_steps, self.top_k, device
         )
+
+    def load_draft_model(
+        self, target_model: nn.Module, target_attn_layer_names: set[str]
+    ) -> nn.Module:
+        model = super().load_draft_model(target_model, target_attn_layer_names)
+        if _DRAFT_VOCAB:
+            head, token_ids = next(
+                (
+                    (m.logits_int4_draft, m.draft_vocab_ids)
+                    for m in target_model.modules()
+                    if getattr(m, "logits_int4_draft", None) is not None
+                ),
+                (None, None),
+            )
+            if head is None:
+                raise ValueError(
+                    "VLLM_DFLASH_DRAFT_VOCAB=1 needs a target with a reduced draft "
+                    "head (VLLM_ML5_DRAFT_VOCAB and the INT4 LM head)"
+                )
+            model.reduced_head = head, token_ids
+        return model
 
     def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
         # fp32 so the walk and the rejection that checks it read the same

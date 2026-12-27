@@ -20,7 +20,7 @@ from tests.gb10.test_drafter_inputs import ROOT, params, pytestmark  # noqa: F40
 
 FLAGS = (
     "GDP_FUSE_IN", "GDP_FUSE_WY", "GDP_FUSE_NORM", "WIDE_S8", "W1_FUSE", "UP_W2_FUSE", "DECAY_BETA_FP4", "ROUTER_MX8",
-    "WIDE_HQ_DSA",
+    "SMQA_UNION", "WIDE_HQ_DSA",
 )  # fmt: skip
 PATTERN = "*M-MEM-"
 WIDEST_GRAPH = 384
@@ -55,7 +55,7 @@ def prefill(model: str, env: dict[str, str], file: str) -> None:
     )  # fmt: skip
     assert {"gdp_in/fp4", "shared/fp4"} <= set(trunk_mx8._stats["by_target"]), "no prefill twins: the flags do nothing"
     worker = llm.llm_engine.engine_core.engine_core.model_executor.driver_worker.worker
-    assert worker.get_model().model.layers[1].s8_in == ("VLLM_ML5_WIDE_S8" in env)
+    assert worker.get_model().model.layers[1].s8_in == (env["VLLM_ML5_WIDE_S8"] == "1")
     gdps = [m for m in worker.get_model().modules() if isinstance(m, MistralGDPAttention)]
     eager, states = [], []
     for gdp in gdps:
@@ -90,7 +90,7 @@ def test_prompts_prefilled_together(tmp_path):
     (tmp_path / "params.json").write_text(json.dumps(config))
     save_file({}, tmp_path / "consolidated.safetensors")  # marks the Mistral format
     # The reference has its prefill weights above the graphs too: below, both engines use the INT4 weights.
-    reference = {"VLLM_ML5_TRUNK_MX8_MIN_TOKENS": str(WIDEST_GRAPH + 1)}
+    reference = {"VLLM_ML5_TRUNK_MX8_MIN_TOKENS": str(WIDEST_GRAPH + 1)} | {f"VLLM_ML5_{f}": "0" for f in FLAGS}
     runs = []
     for env in (reference, {f"VLLM_ML5_{f}": "1" for f in FLAGS}):
         file = str(tmp_path / f"{len(env)}.pt")

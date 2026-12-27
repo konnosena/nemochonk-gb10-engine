@@ -10,10 +10,9 @@
 #     scripts/serve_gb10.sh                       # foreground (Ctrl-C stops it)
 #   DETACH=1 ... scripts/serve_gb10.sh            # background container; waits until ready, then warms up
 #   scripts/serve_gb10.sh --some-vllm-flag ...    # extra arguments are passed to `vllm serve`
+#   SPEC=1 ... scripts/serve_gb10.sh              # MTP drafter only, without the copies of the default (SPEC=copy)
 #   SPEC=dflash2 DFLASH_DIR=~/models/NemoChonk-Nano-95B-A7B-DFlash2 ... scripts/serve_gb10.sh
 #                                                 # block drafter instead of the MTP one (not yet measured on GB10)
-#   SPEC=copy ... scripts/serve_gb10.sh           # MTP drafter; output that repeats the request's own text (code edits,
-#                                                 # quotes) is copied, up to 7 tokens per step (not yet measured on GB10)
 set -euo pipefail
 ENGINE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
@@ -23,7 +22,7 @@ DRAFTER_DIR=${DRAFTER_DIR:-$HOME/models/nemochonk-nano-ja-mtp-drafter}  # drafte
 WORK_DIR=${WORK_DIR:-$HOME/nemochonk-gb10}       # venv (from install_gb10.sh), caches, logs
 PORT=${PORT:-8080}
 HOST=${HOST:-127.0.0.1}                          # 0.0.0.0 = reachable from the network (the API has no authentication)
-SPEC=${SPEC:-1}                                  # speculative decoding: 1 = MTP drafter, copy = MTP drafter + copies, dflash2 = DFlash2 drafter, 0 = off
+SPEC=${SPEC:-copy}                               # speculative decoding: copy = MTP drafter + copies of repeated text, 1 = MTP drafter, dflash2 = DFlash2 drafter, 0 = off
 DFLASH_DIR=${DFLASH_DIR:-$HOME/models/NemoChonk-Nano-95B-A7B-DFlash2}  # DFlash2 drafter (SPEC=dflash2 only)
 DFLASH_K=${DFLASH_K:-15}                         # SPEC=dflash2: draft tokens per step (1-15); 7 needs less than half the state memory
 DFLASH_INT4=${DFLASH_INT4:-1}                    # SPEC=dflash2: 1 = INT4 drafter MLPs (same acceptance, faster drafting), 0 = BF16
@@ -42,7 +41,7 @@ DRAFTER_FILE=nemochonk-nano-ja-mtp-drafter.safetensors
 DRAFT_VOCAB_FILE=draft_vocab_32k.json
 MAXLEN=262144
 MAXSEQS=64
-MAXBATCHED=12288
+MAXBATCHED=32768
 GMU=0.88                                         # do not raise: start-up can run out of memory
 # draft tokens per step by number of running requests: 1 -> K=2, 2-12 -> K=1, >= 13 -> no drafting
 SPEC_CFG='{"method":"mtp","num_speculative_tokens":2,"num_speculative_tokens_per_batch_size":[[1,1,2],[2,12,1],[13,1024,0]]}'
@@ -56,11 +55,12 @@ COPY_CFG='{"method":"mtp","num_speculative_tokens":31,"copy_min_match":12,"num_s
 DFLASH_CFG='{"method":"dflash","model":"/dflash","num_speculative_tokens":'$DFLASH_K',"num_speculative_tokens_per_batch_size":[[1,12,'$DFLASH_K'],[13,1024,0]],"enable_adaptive_verification":true,"draft_sample_method":"probabilistic","kv_cache_dtype":"auto","draft_load_config":{"load_format":"safetensors"}}'
 DFLASH_MAXSEQS=32
 if [ -z "${KV_BYTES+x}" ]; then
+  # Steps of 32K tokens need working memory: with a larger pool, allocations fail during long prompts.
   case "$SPEC" in
-    1) KV_BYTES=41666288693 ;;                   # the drafter layer takes 2 GiB
-    copy) KV_BYTES=40592546869 ;;                # 3 GiB: drafter layer, states of the copied tokens, more CUDA graphs
-    dflash2) KV_BYTES=40592546869 ;;             # drafter weights, draft distributions, state buffers: 3 GiB
-    *) KV_BYTES=43813772341 ;;
+    1) KV_BYTES=33285996544 ;;                   # the drafter layer takes 2 GiB
+    copy) KV_BYTES=32212254720 ;;                # 3 GiB: drafter layer, states of the copied tokens, more CUDA graphs
+    dflash2) KV_BYTES=32212254720 ;;             # drafter weights, draft distributions, state buffers: 3 GiB
+    *) KV_BYTES=35433480192 ;;
   esac
 fi
 DISABLED_KERNELS="FlashInferCutedslMxfp8LinearKernel,FlashInferCutlassMxfp8LinearKernel,MarlinMxfp8LinearKernel,B12xNvFp4W4A16LinearKernel,FlashInferCuteDslNvFp4W4A16LinearKernel,MarlinNvFp4LinearKernel,MarlinLinearKernel,ConchLinearKernel,CutlassW4A8LinearKernel,MacheteLinearKernel,B12xMxfp8LinearKernel,EmulationMxfp8LinearKernel"
@@ -69,7 +69,8 @@ DISABLED_KERNELS="FlashInferCutedslMxfp8LinearKernel,FlashInferCutlassMxfp8Linea
 NV=$ENGINE_DIR/vllm/models/mistral/mistral_large5/nvidia
 [ -f "$MODEL_DIR/tekken.json" ] || { echo "MODEL_DIR=$MODEL_DIR does not look like the model directory (no tekken.json)"; exit 1; }
 [ -x "$WORK_DIR/venv/bin/vllm" ] || { echo "no venv in WORK_DIR=$WORK_DIR; run scripts/install_gb10.sh first"; exit 1; }
-for so in sw2/_sw2_C.so sw2/_sw2p_C.so sw2/_fpf_C.so sw2/_fpf6_C.so fidx/_fidx_C.so wyp/_wyp_C.so wyp/_wyr_C.so; do
+for so in sw2/_{sw2,sw2p,fpf,fpf6,fpf7,fpf7w}_C.so fidx/_fidx_C.so wyp/_{wyp,wyr,wyf}_C.so tpf/_tpf_C.so \
+  smqa/_smqa_C.so; do
   [ -f "$NV/$so" ] || { echo "missing kernel library $so; run csrc_gb10/build.sh"; exit 1; }
 done
 SPEC_ARGS=(); SPEC_ENV=(); DRAFTER_MOUNT=()
@@ -126,23 +127,28 @@ ENV_ARGS=(
   -e SW2_CUDA_PF=1 -e SW2_FUSED_PF=1 -e SW2_FUSED_WS=1 -e SW2_FUSED_X4=0
   -e SW2_FUSED_V6=1 -e SW2_FUSED_V6_MIN_M=1200 -e SW2_FUSED_V6_PF=2 -e SW2_FUSED_V6_PF_MAX_M=1000000
   -e SW2_FUSED_V6_CPA=1 -e SW2_FUSED_V6_CPA_MIN_M=4096
+  -e SW2_SCALE4=1 -e SW2_FUSED_V7=1 -e SW2_FUSED_V7_PF2=2 -e SW2_FUSED_V7_WIDE_MIN_M=20000
   # Gated DeltaProduct prefill / decode kernels
   -e VLLM_ML5_GDP_FAST_EXPAND=1 -e VLLM_ML5_GDP_WY=1 -e VLLM_ML5_GDP_WY_CKPT=1 -e VLLM_ML5_GDP_WY_CPREP=1
   -e VLLM_ML5_GDP_WY_RECUR_PF=1 -e VLLM_ML5_GDP_WY_VCONV=1 -e VLLM_ML5_GDP_WY_CUDA_RECUR=1
   -e VLLM_ML5_GDP_CONV_FUSE=1 -e VLLM_ML5_GDP_CONV_FUSE_SPEC=1
+  -e VLLM_ML5_GDP_FUSE_IN=1 -e VLLM_ML5_GDP_FUSE_WY=1 -e VLLM_ML5_GDP_FUSE_NORM=1
   # prefill-only MXFP8 / NVFP4 copies of the INT4 trunk, tuned GEMM tilings, router
   -e VLLM_ML5_TRUNK_MX8=1 -e VLLM_ML5_TRUNK_MX8_MIN_TOKENS=256 -e VLLM_ML5_TRUNK_MX8_TARGETS=gdp_in,gdp_out,shared,dense
   -e VLLM_ML5_TRUNK_FP4=gdp_in,shared_w1 -e VLLM_ML5_TRUNK_TUNE=1 -e VLLM_ML5_TRUNK_TUNE_MIN_M=256
   -e VLLM_ML5_ROUTER_X3=1 -e VLLM_ML5_ROUTER_X3_MIN_TOKENS=256 -e VLLM_ML5_ROUTER_X3_STACK=1
   -e VLLM_ML5_RELU2_MX8=1 -e VLLM_ML5_WIDE_HQ=1 -e VLLM_ML5_WIDE_DEFER=1 -e VLLM_ML5_GATED_HQ=1
+  -e VLLM_ML5_WIDE_S8=1 -e VLLM_ML5_W1_FUSE=1 -e VLLM_ML5_UP_W2_FUSE=1 -e VLLM_ML5_DECAY_BETA_FP4=1
+  -e VLLM_ML5_ROUTER_MX8=1
   # sparse attention indexer
   -e VLLM_IDX_PREFILL_HEADS=16 -e VLLM_IDX_FUSED_TOPK=1 -e VLLM_IDX_ONEPASS=1 -e VLLM_ML5_SMQA_PREFILL_FP8=1
+  -e VLLM_ML5_SMQA_UNION=1
   # decode kernels
   -e VLLM_ML5_DB_GEMV=1 -e VLLM_ML5_DB_GEMV_MAX_M=4 -e VLLM_ML5_ROUTER_GEMV_MAX_M=4 -e VLLM_MINP_SPLIT=1
   -e VLLM_ML5_GDP_DEC_FUSED=1
   # scheduler: keeps decode running while long prompts are prefilled in chunks
   -e NEMO_SCHED=1 -e NEMO_DUTY=1 -e NEMO_DECODE_SHARE=0.5 -e NEMO_PREFILL_CHUNK=1408 -e NEMO_SHORT_PROMPT=8192
-  -e NEMO_SCHED_FILE=/work/nemo_knobs.json
+  -e NEMO_BUSY_BUDGET=8192 -e NEMO_SCHED_FILE=/work/nemo_knobs.json
 )
 SERVE_ARGS=(
   --host "$HOST" --port "$PORT"

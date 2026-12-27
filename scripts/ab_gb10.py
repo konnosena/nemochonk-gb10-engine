@@ -3,9 +3,12 @@
 # SPDX-FileCopyrightText: Copyright 2026 NemoChonk GB10 contributors
 """A/B of engine flags on one GB10: speed and quality of each flag set in one table (standard library only).
 
-  csrc_gb10/build.sh                                # once: the flag sets need all kernel libraries
+  csrc_gb10/build.sh                                # once: the server needs the kernel libraries
   MODEL_DIR=... DRAFTER_DIR=... WORK_DIR=... python3 scripts/ab_gb10.py
-  python3 scripts/ab_gb10.py --configs base,moe,trunk,all,all16k,base
+  python3 scripts/ab_gb10.py --configs base,previous,dflash2,base
+
+`base` is serve_gb10.sh with its defaults. `previous` is the older configuration: the flags of the fused prefill
+kernels off, SPEC=1 with its KV cache size, steps of up to 12288 tokens and no smaller budget while requests decode.
 
 For each configuration it starts scripts/serve_gb10.sh in a container of its own (CONTAINER, default nemochonk-ab;
 the other settings of that script apply as usual), measures and stops the container. It refuses to start while PORT
@@ -35,19 +38,17 @@ from bench_gb10 import PROMPTS, model_id, stream_chat
 SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(SCRIPTS)
 
-TRUNK = ("GDP_FUSE_IN", "WIDE_S8", "W1_FUSE", "UP_W2_FUSE", "DECAY_BETA_FP4", "ROUTER_MX8")
-MOE_ENV = ["SW2_FUSED_V7=1"]
-TRUNK_ENV = [f"VLLM_ML5_{n}=1" for n in TRUNK]
+# the settings of serve_gb10.sh that `previous` turns off
+PREVIOUS_ENV = [f"VLLM_ML5_{n}=0" for n in (
+    "GDP_FUSE_IN", "GDP_FUSE_WY", "GDP_FUSE_NORM", "WIDE_S8", "W1_FUSE", "UP_W2_FUSE", "DECAY_BETA_FP4", "ROUTER_MX8",
+    "SMQA_UNION")] + ["SW2_SCALE4=0", "SW2_FUSED_V7=0", "SW2_FUSED_V7_PF2=0", "SW2_FUSED_V7_WIDE_MIN_M=0",
+                      "NEMO_BUSY_BUDGET=0"]
 # name: (settings of serve_gb10.sh, EXTRA_ENV, extra `vllm serve` arguments)
 CONFIGS = {
     "base": ({}, [], []),
-    "moe": ({}, MOE_ENV, []),
-    "trunk": ({}, TRUNK_ENV, []),
-    "all": ({}, MOE_ENV + TRUNK_ENV, []),
-    "all16k": ({}, MOE_ENV + TRUNK_ENV + ["NEMO_BUSY_BUDGET=12288"], ["--max-num-batched-tokens", "16384"]),
-    "copy": ({"SPEC": "copy"}, [], []),
+    "previous": ({"SPEC": "1", "KV_BYTES": "41666288693"}, PREVIOUS_ENV, ["--max-num-batched-tokens", "12288"]),
     "dflash2": ({"SPEC": "dflash2"}, [], []),
-} | {n.lower(): ({}, [f"VLLM_ML5_{n}=1"], []) for n in TRUNK}
+}
 
 DECODE_PROMPTS = {
     "ja": PROMPTS[0],
@@ -346,7 +347,7 @@ def report(runs):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--configs", default="base,all,base", help="comma-separated: " + ", ".join(CONFIGS))
+    ap.add_argument("--configs", default="base,previous,base", help="comma-separated: " + ", ".join(CONFIGS))
     ap.add_argument("--base", default="", help="measure this running server; no containers")
     ap.add_argument("--out", default=f"ab_gb10_{time.strftime('%Y%m%d_%H%M%S')}.json")
     ap.add_argument("--sizes", default="8192,32768,131072", help="three prefill sizes in tokens")

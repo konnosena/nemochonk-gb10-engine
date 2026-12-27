@@ -78,8 +78,7 @@ def main():
     print(f"{p.name}, sm_{p.major}{p.minor}, {p.multi_processor_count} SMs, L2 {getattr(p, 'L2_cache_size', 0) >> 20} MB")
     t0 = time.time()
     L = Layer(distinct=64)
-    if sw2.SCALE4:
-        L.S2 = sw2.pack_scales(L.S2)
+    S2 = sw2.pack_scales(L.S2) if sw2.SCALE4 else L.S2
     scales = sw2.v7_scale_max(L.S1, L.S2)
     print(f"layer ready in {time.time() - t0:.0f} s; ms per MoE layer (output error)")
     print(f"{'tokens':>7} {'v6':>16} " + " ".join(f"{v:>16}" for v in args.v7))
@@ -98,12 +97,12 @@ def main():
         a7 = {bm: moe_align_block_size(ids, bm, L.E, None, ignore_invalid_experts=True) for bm in (64, 128)}
 
         def v6():
-            sw2.fused_moe_prefill(x, topk, L.W1, L.S1, L.W2, L.S2, slots, *a6, L.clamp)
+            sw2.fused_moe_prefill(x, topk, L.W1, L.S1, L.W2, S2, slots, *a6, L.clamp)
             total()
 
         def v7(variant, pf, bm):
             sw2.fused_moe_prefill_v7(
-                x, w, L.W1, L.S1, L.W2, L.S2, scales, slots, work, out, *a7[bm], L.clamp, variant=variant, pf=pf,
+                x, w, L.W1, L.S1, L.W2, S2, scales, slots, work, out, *a7[bm], L.clamp, variant=variant, pf=pf,
                 bm=bm)
             if not variant & 1:
                 total()

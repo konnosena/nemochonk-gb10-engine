@@ -659,6 +659,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 prefill_query_start_loc = non_spec_query_start_loc
                 prefill_query_start_loc_cpu = non_spec_query_start_loc_cpu
                 prefill_state_indices = non_spec_state_indices_tensor
+            assert prefill_state_indices is not None
+            # Prefill kernels take a plain pointer, not a column of the slot table.
+            prefill_state_indices = prefill_state_indices.contiguous()
 
             if self.gdn_prefill_backend == "aiter_flydsl":
                 # AITER carries its own reusable varlen metadata and has no use
@@ -935,7 +938,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         if masks is None:
             non_spec_indices = blk_table[:, 0]
             if m.num_prefills > 0:
-                prefill_indices = non_spec_indices[m.num_decodes :]
+                prefill_indices = non_spec_indices[m.num_decodes :].contiguous()
         elif m.num_prefills == 0:
             # Same as build(): padded sequences trail the spec decodes.
             spec_indices = blk_table[: m.num_spec_decodes, : self.num_spec + 1]

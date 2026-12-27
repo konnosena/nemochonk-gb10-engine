@@ -22,7 +22,7 @@ def serve_env() -> dict[str, str]:
     with open(os.path.join(ROOT, "scripts", "serve_gb10.sh"), encoding="utf-8") as f:
         script = f.read()
     env = {}
-    for name, value in re.findall(r'-e ((?:SPARSE_W2|SW2|VLLM|NEMO)\w*)=("[^"]*"|[^\s)]+)', script):
+    for name, value in re.findall(r'-e ((?:SPARSE_W2|SW2|VLLM|NEMO|PYTORCH)\w*)=("[^"]*"|[^\s)]+)', script):
         if SKIP.search(name):
             continue
         if ref := re.fullmatch(r'"\$(\w+)"', value):  # a variable of the script with a literal default

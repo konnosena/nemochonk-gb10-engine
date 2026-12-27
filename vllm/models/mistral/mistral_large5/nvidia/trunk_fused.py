@@ -12,6 +12,9 @@ WY prep and recurrence kernels then read 1/2 of the q / k bytes, once instead of
 projections (the conv history) are only kept for the last 3 rows of each sequence and before a prefix-cache checkpoint.
 Needs VLLM_ML5_GDP_WY=1, _CONV_FUSE=1, _WY_CPREP=1, _WY_CUDA_RECUR=1.
 
+VLLM_ML5_GDP_FUSE_WY=1 (default off): behind that projection, prep and recurrence run as one kernel
+(csrc_gb10/wyp/wyf_kernels.cu), with no triangular factors in global memory.
+
 VLLM_ML5_UP_W2_FUSE=1 (default off): the latent up-projection and the shared experts' w2 run as one GEMM over both inputs
 side by side (K = latent + intermediate), so their sum is accumulated in FP32 and the residual write reads one update
 instead of two. The latent RMSNorm writes the GEMM's MXFP8 input. Needs VLLM_ML5_RELU2_MX8=1 and VLLM_ML5_WIDE_DEFER=1.
@@ -38,6 +41,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 logger = init_logger(__name__)
 
 GDP_IN = os.environ.get("VLLM_ML5_GDP_FUSE_IN", "0") == "1"
+GDP_WY = os.environ.get("VLLM_ML5_GDP_FUSE_WY", "0") == "1"
 W1 = os.environ.get("VLLM_ML5_W1_FUSE", "0") == "1"
 UP_W2 = os.environ.get("VLLM_ML5_UP_W2_FUSE", "0") == "1"
 DECAY_BETA = os.environ.get("VLLM_ML5_DECAY_BETA_FP4", "0") == "1"
@@ -476,6 +480,19 @@ def gdp_input(gdp, twin, xq, xs, xts) -> torch.Tensor | None:
 
 
 _LOGGED: list = []
+_LIBWYF = None
+
+
+def _libwyf():
+    global _LIBWYF
+    if _LIBWYF is None:
+        lib = ctypes.CDLL(os.path.join(os.path.dirname(__file__), "wyp", "_wyf_C.so"))
+        vp, i, f, ll = ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_longlong
+        lib.wyf_launch.argtypes = [
+            vp, ll, ll, vp, ll, vp, ll, i, vp, ll, i, vp, vp, f, i, f, vp, ll,
+            vp, ll, ll, vp, vp, vp, i, vp, vp, ll, ll, i, vp]
+        _LIBWYF = lib
+    return _LIBWYF
 
 
 def gdp_prefill(gdp, metadata, fused: FusedRows, decay, beta_logits, output) -> None:
@@ -502,27 +519,33 @@ def gdp_prefill(gdp, metadata, fused: FusedRows, decay, beta_logits, output) -> 
         ck_states = ssm_state.new_empty(n_rows, *ssm_state.shape[1:])
         ck = (chunks, ck_states[row0:])
     a_log, dt_bias = gdp.A_log.float().contiguous(), gdp.dt_bias.float().contiguous()
-    n_chunks = -(-output.shape[0] * n_house // wy._BT) + n_seq
-    t_scr = x.new_empty((n_chunks, heads, wy._BT, wy._BT))
-    m_scr = x.new_empty((n_chunks, heads, 32, wy._BT))
 
-    no_conv = (None, None, None, 0, None, None, None, 0, 0, 0)  # filters, states: the projection used them
     gates = (
         decay.data_ptr(), decay.stride(0), int(decay.dtype == torch.float32),
         beta_logits.data_ptr(), beta_logits.stride(0), int(beta_logits.dtype == torch.float32),
         a_log.data_ptr(), dt_bias.data_ptr(), gdp.decay_lower_bound or 0.0, int(gdp.decay_lower_bound is not None))
     seqs = (slots.data_ptr(), has.data_ptr(), cu.data_ptr(), n_seq)
     qk8 = (x.data_ptr(), 2 * x.stride(0), nqk)
-    rc = wy._libwyp().wyp_launch(
-        None, None, None, 0, *no_conv, *seqs, *gates, _NORM_EPS, None, None, None, 0,
-        t_scr.data_ptr(), m_scr.data_ptr(), heads, n_chunks, *qk8, stream)
-    _check(rc, "wyp_launch")
-    rc = wy._libwyr().wyr_launch(
-        None, 0, None, 0, None, None, x[:, nqk:].data_ptr(), x.stride(0), *no_conv, *gates, dim_k**-0.5, _NORM_EPS,
-        output.data_ptr(), output.stride(0), t_scr.data_ptr(), m_scr.data_ptr(),
-        ssm_state.data_ptr(), ssm_state.stride(0), ssm_state.stride(1), *seqs,
-        ck[0].data_ptr(), ck[1].data_ptr(), ck[1].stride(0), ck[1].stride(1), heads, 0, *qk8, stream)
-    _check(rc, "wyr_launch")
+    v = (x[:, nqk:].data_ptr(), x.stride(0))
+    out = (output.data_ptr(), output.stride(0))
+    states = (ssm_state.data_ptr(), ssm_state.stride(0), ssm_state.stride(1), *seqs,
+              ck[0].data_ptr(), ck[1].data_ptr(), ck[1].stride(0), ck[1].stride(1), heads)
+    if GDP_WY:
+        rc = _libwyf().wyf_launch(*qk8, *v, *gates, dim_k**-0.5, *out, *states, stream)
+        _check(rc, "wyf_launch")
+    else:
+        n_chunks = -(-output.shape[0] * n_house // wy._BT) + n_seq
+        t_scr = x.new_empty((n_chunks, heads, wy._BT, wy._BT))
+        m_scr = x.new_empty((n_chunks, heads, 32, wy._BT))
+        no_conv = (None, None, None, 0, None, None, None, 0, 0, 0)  # filters, states: the projection used them
+        rc = wy._libwyp().wyp_launch(
+            None, None, None, 0, *no_conv, *seqs, *gates, _NORM_EPS, None, None, None, 0,
+            t_scr.data_ptr(), m_scr.data_ptr(), heads, n_chunks, *qk8, stream)
+        _check(rc, "wyp_launch")
+        rc = wy._libwyr().wyr_launch(
+            None, 0, None, 0, None, None, *v, *no_conv, *gates, dim_k**-0.5, _NORM_EPS,
+            *out, t_scr.data_ptr(), m_scr.data_ptr(), *states, 0, *qk8, stream)
+        _check(rc, "wyr_launch")
     rc = _lib().tpf_conv_state(
         fused.tail.data_ptr(), conv_state.data_ptr(), *conv_state.stride(), *seqs, nqkv, stream)
     _check(rc, "tpf_conv_state")

@@ -478,7 +478,7 @@ class _Mx8TwinMixin:
     _mx8_key: int = -1
     _mx8_n: int = 0
     _fp4: bool = False
-    _tiles: bool = False  # the twin is a trunk_fused.TileTwin
+    _tiles: bool = False  # the twin is a trunk_fused.TileTwin (which takes no plain rows: not in the MTP drafter)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if getattr(layer, "_already_called_process_weights_after_loading", False):
@@ -495,6 +495,7 @@ class _Mx8TwinMixin:
                 if weight.is_cuda
                 else torch.device("cuda", torch.cuda.current_device())
             )
+            self._tiles = self._tiles and getattr(layer, "_ml5_wide_input", False)
             if self._fp4:
                 packed, s4, gs4 = quantize_nvfp4_rows(weight, dev, FP4_SCALE)
                 nbytes = packed.numel() + s4.numel()

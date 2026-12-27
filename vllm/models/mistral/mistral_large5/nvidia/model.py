@@ -421,6 +421,10 @@ class MistralLarge5DecoderLayer(nn.Module):
         self.next_wide_reads: Callable[[], tuple[WideRead, ...]] | None = None
         # Large calls find / leave the residual streams in wide_hq's INT8 format.
         self.s8_in = self.s8_out = False
+        # MistralLarge5Model.tap_mixer_inputs: forward() of the model reads the normed mixer input too.
+        self.mixer_input_tapped = False
+        for module in self.modules():
+            module._ml5_wide_input = True  # trunk_mx8: large calls bring rows that a wide read quantized
 
     def sp_residual_mxfp8_readers(
         self,
@@ -446,14 +450,15 @@ class MistralLarge5DecoderLayer(nn.Module):
                 self.attention_wide_residual,
                 self.input_layernorm,
                 self.self_attn.wqkv_gate,
-                store_normed=not trunk_fused.takes_decay_beta(self.self_attn),
+                store_normed=self.mixer_input_tapped
+                or not trunk_fused.takes_decay_beta(self.self_attn),
             )
         elif self.self_attn.indexer is None:
             mixer_read = WideRead(
                 self.attention_wide_residual,
                 self.input_layernorm,
                 self.self_attn.qkv_proj,
-                store_normed=False,
+                store_normed=self.mixer_input_tapped,
             )
         else:
             mixer_read = WideRead(
@@ -854,6 +859,7 @@ class MistralLarge5Model(nn.Module):
                 dtype=vllm_config.model_config.dtype,
                 device=current_platform.device_type,
             )
+            self.tap_mixer_inputs(self.mtp_tap_blocks)
 
         self.make_empty_intermediate_tensors = (
             _make_empty_wide_residual_intermediate_tensors_factory(
@@ -862,6 +868,20 @@ class MistralLarge5Model(nn.Module):
                 self.residual_in_fp32,
             )
         )
+
+    def tap_mixer_inputs(self, blocks: Iterable[int]) -> None:
+        """Have these blocks' normed BF16 mixer inputs stored for `tapped_mixer_input`,
+        also where the mixer itself reads quantized rows only."""
+        for idx in blocks:
+            if self.sp_residual is not None or not self.start_layer < idx < self.end_layer:
+                raise ValueError(f"Block {idx} has no mixer input to tap: {self.start_layer=}, {self.end_layer=}")
+            self.layers[idx].mixer_input_tapped = True
+
+    def tapped_mixer_input(self, idx: int, block_input: tuple[WideReadResult, ...] | None) -> torch.Tensor:
+        normed = None if block_input is None else block_input[0][0]
+        if normed is None:
+            raise RuntimeError(f"Block {idx} is tapped, but its normed mixer input was not stored")
+        return normed
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -903,13 +923,13 @@ class MistralLarge5Model(nn.Module):
         block_input = None
         for idx in range(self.start_layer, self.end_layer):
             layer = self.layers[idx]
-            if self.mtp_taps is not None and idx in self.mtp_tap_blocks and block_input is not None:
-                tap = block_input[0][0]
-                if tap is not None and _MTP_TAPS_FUSED and tap.dim() == 2 and tap.stride(1) == 1:
+            if self.mtp_taps is not None and idx in self.mtp_tap_blocks:
+                tap = self.tapped_mixer_input(idx, block_input)
+                if _MTP_TAPS_FUSED and tap.dim() == 2 and tap.stride(1) == 1:
                     from vllm.models.mistral.mistral_large5.nvidia.mtp_fast import unit_rms_into
 
                     unit_rms_into(tap, self.mtp_taps[:num_tokens, self.mtp_tap_blocks.index(idx)])
-                elif tap is not None:
+                else:
                     t = tap.float()
                     t = t * torch.rsqrt(t.pow(2).mean(-1, keepdim=True) + 1e-5)
                     self.mtp_taps[:num_tokens, self.mtp_tap_blocks.index(idx)].copy_(t.to(tap.dtype))

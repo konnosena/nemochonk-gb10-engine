@@ -14,12 +14,15 @@
 //   EMIT : logits again -> keys above the threshold are written out, the threshold bin goes to a candidate list that
 //          the same CTA reduces exactly (warp radix select on the fp32 order key).
 // Single pass (fidx_topk1, round 8):
-//   SMP  : logits of every S-th key only -> per-row floor bin = the r-th smallest sampled bin (r ~ 1.5 topk / S).
-//   ONE  : logits of all keys once; keys whose bin is at or below the floor go to a per-row candidate list (fp32 order
-//          key + index); the CTA then selects the exact top-k from the list (warp radix select). The floor only has to
-//          hold at least topk keys (then it holds the whole top-k and every tie at the cut-off); rows where it holds
-//          fewer, or more than the list capacity, are flagged S_REDO and go through H0 / REF / EMIT (gated launches
-//          that return at once when no row was flagged).
+//   SMP  : logits of every S-th key only -> two bins per row: the floor (the r-th smallest sampled bin, r > topk / S)
+//          and the sure bin (at most rsure < topk / S samples lie below it).
+//   ONE  : logits of all keys once; keys below the sure bin are written out, the others whose bin is at or below the
+//          floor go to a candidate list (fp32 order key + index), from which the CTA then selects the rest of the exact
+//          top-k (warp radix select). That is right if at most topk keys lie below the sure bin and at least topk at or
+//          below the floor; the other rows, and those whose list overflows, are flagged S_REDO and go through H0 / REF /
+//          EMIT (gated launches that return at once when no row was flagged).
+//          The lists belong to the CTAs that run at a time, not to the rows, so they stay in L2 instead of passing
+//          through DRAM twice.
 //
 // Bit-exactness: the logit of every (query, key) is computed with the same operations in the same order as
 // DeepGEMM's sm120_fp8_mqa_logits kernel (MIT license, (c) DeepSeek; vllm/third_party/deep_gemm/include/deep_gemm/
@@ -85,8 +88,9 @@ struct Args {
   int* st;               // [R, STW]
   uint32_t* cand;        // [R, CAP, 2]
   // single pass
-  uint32_t* cand2;       // [2, R, capc]: fp32 order keys, then row-relative indices
-  int capc, sstride, rsmp;
+  uint32_t* cand2;       // [lists, 2, BQ, capc]: fp32 order keys, then row-relative indices
+  int* taken;            // [lists]: 1 while a CTA has the list
+  int lists, capc, sstride, rsmp, rsure;
   int* redo;             // ONE: count of rows flagged S_REDO
   const int* gate;       // H0 / REF / EMIT: only rows flagged S_REDO, nothing at all when *gate == 0
 };
@@ -210,7 +214,7 @@ __global__ void __launch_bounds__(128 * NG, MODE == M_ONE ? FIDX_ONE_MINB : 1) f
       if constexpr (MODE == M_LOGITS || MODE == M_NONE) act = len > 0;
       else if constexpr (MODE == M_H0) act = len > a.topk && (a.gate == nullptr || a.st[r * STW] == S_REDO);
       else if constexpr (MODE == M_SMP) act = len > a.capc;
-      else if constexpr (MODE == M_ONE) { act = len > a.topk; fl = a.st[r * STW + 1]; }
+      else if constexpr (MODE == M_ONE) { act = len > a.topk; fl = a.st[r * STW + 1]; dlo = (uint32_t)a.st[r * STW + 2]; }
       else {
         const int* st = a.st + r * STW;
         const int s = st[0];
@@ -232,6 +236,21 @@ __global__ void __launch_bounds__(128 * NG, MODE == M_ONE ? FIDX_ONE_MINB : 1) f
   __syncthreads();
   const int kv_lo = srange[0], kv_hi = min(srange[1], a.Nk);
   const bool any = kv_lo < kv_hi;
+  uint32_t* list = nullptr;  // ONE: this CTA's candidates, a free list from the SM's own ones on
+  int li = 0;
+  if constexpr (MODE == M_ONE) {
+    __syncthreads();  // srange is read, thread 0 reuses it
+    if (tid == 0) {
+      uint32_t sm;
+      asm volatile("mov.u32 %0, %%smid;" : "=r"(sm));
+      li = (int)((sm * 2u) % (uint32_t)a.lists);
+      while (atomicCAS(a.taken + li, 0, 1) != 0) li = li + 1 < a.lists ? li + 1 : 0;
+      srange[0] = li;
+    }
+    __syncthreads();
+    li = srange[0];
+    list = a.cand2 + (size_t)li * 2 * BQ * a.capc;
+  }
 
   if constexpr (MODE == M_REF)
     if (!any) return;
@@ -397,21 +416,25 @@ __global__ void __launch_bounds__(128 * NG, MODE == M_ONE ? FIDX_ONE_MINB : 1) f
             if (cn[i]) atomicAdd(&hist[qloc[i] * 1024 + (bb[i] >> 1)], 1u << ((bb[i] & 1) * 16));
         }
       } else if constexpr (MODE == M_ONE) {
-        bool cn[NTW]; bool anyc = false;
+        bool cn[NTW], sr[NTW]; bool anyc = false;
         #pragma unroll
         for (int i = 0; i < NTW; ++i) {
-          cn[i] = vd[i] && (int)bin0(lg[i]) <= rfl[i];
-          anyc |= cn[i];
+          const int b = (int)bin0(lg[i]);
+          sr[i] = vd[i] && b < (int)rdlo[i];
+          cn[i] = vd[i] && !sr[i] && b <= rfl[i];
+          anyc |= sr[i] | cn[i];
         }
         if (__any_sync(0xffffffffu, anyc)) {
           #pragma unroll
           for (int i = 0; i < NTW; ++i) {
             const int ql = qloc[i];
+            const int ps = claim(sr[i], &ssel[ql], lane);
+            if (sr[i] && ps < a.topk) a.out[(size_t)(row0 + ql) * a.out_stride + ps] = key - rks[i];
             const int pc = claim(cn[i], &scnd[ql], lane);
             if (cn[i] && pc < a.capc) {
-              const size_t o = (size_t)(row0 + ql) * a.capc + pc;
-              a.cand2[o] = dkey(lg[i]);
-              a.cand2[(size_t)a.R * a.capc + o] = (uint32_t)(key - rks[i]);
+              const size_t o = (size_t)ql * a.capc + pc;
+              list[o] = dkey(lg[i]);
+              list[(size_t)BQ * a.capc + o] = (uint32_t)(key - rks[i]);
             }
           }
         }
@@ -542,28 +565,29 @@ __global__ void __launch_bounds__(128 * NG, MODE == M_ONE ? FIDX_ONE_MINB : 1) f
       const int row = row0 + ql;
       if (row >= a.R) continue;
       int* st = a.st + row * STW;
-      if (!sact[ql]) { if (lane == 0) st[1] = 2047; continue; }
+      if (!sact[ql]) { if (lane == 0) { st[1] = 2047; st[2] = 0; } continue; }
       uint32_t local = 0;
       #pragma unroll 4
       for (int j = 0; j < 32; ++j) { const uint32_t w = hist[ql * 1024 + lane * 32 + j]; local += (w & 0xffffu) + (w >> 16); }
       uint32_t incl = local;
       #pragma unroll
       for (int o = 1; o < 32; o <<= 1) { const uint32_t y = __shfl_up_sync(0xffffffffu, incl, o); if (lane >= o) incl += y; }
-      const uint32_t need = (uint32_t)a.rsmp;
-      if (__shfl_sync(0xffffffffu, incl, 31) < need) { if (lane == 0) st[1] = 2047; continue; }
-      const uint32_t excl = incl - local;
-      const unsigned m = __ballot_sync(0xffffffffu, excl < need && incl >= need);
-      const int L = __ffs(m) - 1;
-      if (lane == L) {
-        uint32_t c = excl;
-        int b = 2047;
-        for (int j = 0; j < 64; ++j) {
-          const uint32_t w = hist[ql * 1024 + lane * 32 + (j >> 1)];
-          const uint32_t n = (j & 1) ? (w >> 16) : (w & 0xffffu);
-          if (c + n >= need) { b = lane * 64 + j; break; }
-          c += n;
+      const uint32_t excl = incl - local, total = __shfl_sync(0xffffffffu, incl, 31);
+      #pragma unroll
+      for (int e = 0; e < 2; ++e) {  // the first bin that brings the count to rsmp, the first that brings it above rsure
+        const uint32_t need = (uint32_t)(e ? a.rsure + 1 : a.rsmp);
+        if (total < need) { if (lane == 0) st[1 + e] = 2047; continue; }
+        if (excl < need && incl >= need) {
+          uint32_t c = excl;
+          int b = 2047;
+          for (int j = 0; j < 64; ++j) {
+            const uint32_t w = hist[ql * 1024 + lane * 32 + (j >> 1)];
+            const uint32_t n = (j & 1) ? (w >> 16) : (w & 0xffffu);
+            if (c + n >= need) { b = lane * 64 + j; break; }
+            c += n;
+          }
+          st[1 + e] = b;
         }
-        st[1] = b;
       }
     }
   } else if constexpr (MODE == M_ONE) {
@@ -580,16 +604,19 @@ __global__ void __launch_bounds__(128 * NG, MODE == M_ONE ? FIDX_ONE_MINB : 1) f
         if (lane == 0) st[0] = S_DONE;
         continue;
       }
-      const int c = scnd[ql];
+      const int c = scnd[ql], sure = ssel[ql];
       if (lane == 0) st[6] = c;
-      if (c < a.topk || c > a.capc) {  // floor too tight or list overflow: H0 / REF / EMIT redo the row
+      if (sure > a.topk || sure + c < a.topk || c > a.capc) {  // H0 / REF / EMIT redo the row
         if (lane == 0) { st[0] = S_REDO; atomicAdd(a.redo, 1); }
         continue;
       }
-      const uint32_t* ck = a.cand2 + (size_t)row * a.capc;                       // order keys
-      const uint32_t* ci = a.cand2 + (size_t)a.R * a.capc + (size_t)row * a.capc;  // indices
+      if (sure == a.topk) { if (lane == 0) st[0] = S_DONE; continue; }
+      orow += sure;
+      const int want = a.topk - sure;
+      const uint32_t* ck = list + (size_t)ql * a.capc;     // order keys
+      const uint32_t* ci = ck + (size_t)BQ * a.capc;       // indices
       constexpr int UB = 8;  // loads in flight per lane
-      int need = a.topk;
+      int need = want;
       uint32_t pfx = 0, msk = 0;
       #pragma unroll 1
       for (int shift = 24; shift >= 0; shift -= 8) {
@@ -640,8 +667,8 @@ __global__ void __launch_bounds__(128 * NG, MODE == M_ONE ? FIDX_ONE_MINB : 1) f
         msk |= 255u << shift;
         __syncwarp();
       }
-      // pfx = cut-off key T, need = ties at T to take; keys below T number topk - need
-      const int nlt = a.topk - need;
+      // pfx = cut-off key T, need = ties at T to take; keys below T number want - need
+      const int nlt = want - need;
       int bs = 0, bt = 0;
       #pragma unroll 1
       for (int i0 = 0; i0 < c; i0 += 32 * UB) {
@@ -660,6 +687,8 @@ __global__ void __launch_bounds__(128 * NG, MODE == M_ONE ? FIDX_ONE_MINB : 1) f
       }
       if (lane == 0) st[0] = S_DONE;
     }
+    __syncthreads();
+    if (tid == 0) { __threadfence(); atomicExch(a.taken + li, 0); }
   } else if constexpr (MODE == M_EMIT) {
     uint32_t* wh = reinterpret_cast<uint32_t*>(sK) + warp * 256;  // per-warp 256-bin scratch (K stages are free now)
     const unsigned lt = (1u << lane) - 1u;
@@ -748,6 +777,14 @@ static int launch(const Args& a, cudaStream_t s) {
   return cudaGetLastError() != cudaSuccess ? 2 : 0;
 }
 
+static int num_sms() {
+  static int n = 0;
+  int dev = 0;
+  if (!n && (cudaGetDevice(&dev) != cudaSuccess ||
+             cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess)) n = 128;
+  return n;
+}
+
 }  // namespace fidx
 
 using namespace fidx;
@@ -785,23 +822,33 @@ int fidx_topk(const void* q, const void* w, const void* k, const void* ksc, cons
   return e;
 }
 
-// single pass: sample floor (every sstride-th key, rsmp-th smallest bin), one logits pass into a [R, capc, 2] candidate
-// list with an in-CTA exact select, then H0 / REF / EMIT for the rows it flagged (none normally). redo: 1 int scratch.
+// ints of fidx_topk1's scratch: candidate lists for all CTAs that can run at a time, their flags, the redo count
+long long fidx_scratch_ints(int capc) {
+  const long long lists = 2 * num_sms() + 16;
+  return lists * (2ll * 16 * capc + 1) + 1;
+}
+
+// single pass: sample both bins (every sstride-th key, rsmp / rsure), one logits pass with an in-CTA exact select from its
+// candidate list, then H0 / REF / EMIT for the rows it flagged (none normally). cand2: fidx_scratch_ints(capc) ints; the
+// last one is the number of flagged rows.
 int fidx_topk1(const void* q, const void* w, const void* k, const void* ksc, const void* ks, const void* ke, int R,
                int Nk, int topk, void* out, int out_stride, void* st, void* cand, void* cand2, int capc, int sstride,
-               int rsmp, void* redo, void* stream) {
-  if (capc < topk || sstride < 1 || rsmp < 1) return 8;
+               int rsmp, int rsure, void* stream) {
+  if (capc < topk || sstride < 1 || rsmp < 1 || rsure < 0) return 8;
   Args a{};
   a.q = (const uint8_t*)q; a.w = (const float*)w; a.k = (const uint8_t*)k; a.ksc = (const float*)ksc;
   a.ks = (const int*)ks; a.ke = (const int*)ke; a.R = R; a.Nk = Nk; a.topk = topk;
   a.out = (int*)out; a.out_stride = out_stride; a.st = (int*)st; a.cand = (uint32_t*)cand;
-  a.cand2 = (uint32_t*)cand2; a.capc = capc; a.sstride = sstride; a.rsmp = rsmp; a.redo = (int*)redo;
+  a.cand2 = (uint32_t*)cand2; a.capc = capc; a.sstride = sstride; a.rsmp = rsmp; a.rsure = rsure;
+  a.lists = 2 * num_sms() + 16;
+  a.taken = (int*)cand2 + a.lists * 2ll * 16 * capc;
+  a.redo = a.taken + a.lists;
   cudaStream_t s = (cudaStream_t)stream;
-  if (cudaMemsetAsync(redo, 0, sizeof(int), s) != cudaSuccess) return 7;
+  if (cudaMemsetAsync(a.taken, 0, sizeof(int) * (a.lists + 1), s) != cudaSuccess) return 7;
   int e = launch<16, M_SMP, FIDX_CV, 3, FIDX_SMP_NG>(a, s);
   if (!e) e = launch<16, M_ONE, FIDX_CV, FIDX_ONE_NST, FIDX_ONE_NG>(a, s);
   Args b = a;
-  b.redo = nullptr; b.gate = (const int*)redo;
+  b.redo = nullptr; b.gate = a.redo;
   if (!e) e = launch<16, M_H0, FIDX_CV, 3, FIDX_H0_NG>(b, s);
   for (int lv = 1; lv <= 3 && !e; ++lv) { b.level = lv; e = launch<8, M_REF, FIDX_CV, 3>(b, s); }
   if (!e) e = launch<16, M_EMIT, FIDX_CV, 3, FIDX_EMIT_NG>(b, s);

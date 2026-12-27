@@ -14,7 +14,8 @@ SPARSE_W2=1 (default off):
   * decode (M <= SW2_MAX_TOKENS tokens): CUDA kernel (sw2/_sw2_C.so) that reads only the
     W2 rows with a nonzero activation in some slot of the align block, plus a fused
     k-split reduce / top-k weighted sum;
-  * prefill and large batches: dense Triton grouped GEMM (tensor cores) on the same layout.
+  * prefill and large batches: dense Triton grouped GEMM (tensor cores) on the same layout, or with
+    SW2_FUSED_PF=1 one CUDA kernel for the whole routed-expert step (v5, v6 or v7, see the flags below).
 """
 
 import ctypes
@@ -81,6 +82,22 @@ FUSED_V6_CPA = os.environ.get("SW2_FUSED_V6_CPA", "0").lower() in ("1", "true")
 FUSED_V6_CPA_MIN_M = int(os.environ.get("SW2_FUSED_V6_CPA_MIN_M", "4096") or 4096)
 _LIBF = None
 _LIBF6 = None
+# SW2_FUSED_V7=1 (needs SW2_FUSED_PF=1) -> for M >= SW2_FUSED_V7_MIN_M the fused step runs the v7 kernel
+# (sw2/_fpf7_C.so): x and h as NVFP4, W13 and W2 both on the FP4-rate MMA, W2 rows of neurons that are zero for a
+# whole align block (64 slots) never read. Smaller steps, and layers whose scales it cannot represent, use v6 / v5.
+# SW2_FUSED_V7_VARIANT (default 5): bit 0: 0 = slots, then the top-k sum (deterministic), 1 = BF16 atomics into the
+# output (no slot buffer round trip; the summation order, so the last bit, varies between runs). Bit 1 (+2): ask the
+# L2 to keep the activation scratch (evict_last). Bit 2 (+4): x in two NVFP4 terms; without it W13 is faster, but the
+# error on real activations is above v6's.
+# SW2_FUSED_V7_PF1 / _PF2: L2 prefetch distance in 64-neuron chunks for W13 / W2 (0 = off).
+FUSED_V7 = os.environ.get("SW2_FUSED_V7", "0").lower() in ("1", "true")
+FUSED_V7_VARIANT = int(os.environ.get("SW2_FUSED_V7_VARIANT", "5") or 5)
+FUSED_V7_MIN_M = int(os.environ.get("SW2_FUSED_V7_MIN_M", "1200") or 1200)
+FUSED_V7_PF1 = int(os.environ.get("SW2_FUSED_V7_PF1", "0") or 0)
+FUSED_V7_PF2 = int(os.environ.get("SW2_FUSED_V7_PF2", "0") or 0)
+FUSED_V7_BM = 64
+_LIBF7 = None
+_v7_scratch: dict[torch.device, torch.Tensor] = {}
 KSPLIT_ENV = os.environ.get("SW2_KSPLIT", "")  # e.g. "1:16,2:8,4:8,8:4,16:2,32:2,64:1"
 TEAMS = int(os.environ.get("SW2_TEAMS", "4"))
 ALIGN_BS = 8
@@ -381,6 +398,54 @@ def _libf6():
         assert lib.fpf6_bm() == _libf().fpf_bm()
         _LIBF6 = lib
     return _LIBF6
+
+
+def _libf7():
+    global _LIBF7
+    if _LIBF7 is None:
+        lib = ctypes.CDLL(os.path.join(os.path.dirname(__file__), "sw2", "_fpf7_C.so"))
+        vp, i, f = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
+        lib.fpf7_xprep.argtypes = [vp, i, i, i, vp, vp, vp, vp, i, vp]
+        lib.fpf7_launch.argtypes = [i, vp, vp, vp, i] + [vp] * 7 + [i, i, vp, vp, i, i, f, i, i, i, vp, i, vp]
+        lib.fpf7_scratch_bytes.argtypes = [i]
+        lib.fpf7_scratch_bytes.restype = ctypes.c_longlong
+        assert lib.fpf7_bm() == FUSED_V7_BM
+        _LIBF7 = lib
+    return _LIBF7
+
+
+def v7_scale_max(S1: torch.Tensor, S2: torch.Tensor) -> tuple[int, int] | None:
+    """Largest E8M0 byte of W13 and of W2 (load time: reads the GPU), None when v7 cannot run the layer."""
+    m1, m2 = (int(s.view(torch.uint8).max()) for s in (S1, S2))
+    if not (16 <= m1 <= 127 and 16 <= m2 <= 127):
+        logger.warning("SW2_FUSED_V7: scale bytes up to %d / %d in this layer, not used", m1, m2)
+        return None
+    return m1, m2
+
+
+def fused_moe_prefill_v7(
+    x, topk_weights, W1, S1, W2, S2, scale_max, slots, work, out, sorted_ids, expert_ids, ntp, relu2_clamp,
+    variant=FUSED_V7_VARIANT, pf=(FUSED_V7_PF1, FUSED_V7_PF2),
+) -> None:
+    """variant bit 0 = 0: slots[slot, :] = W2[e] relu2(W1[e] x[slot // topk]); 1: out[token, :] = the weighted sum
+    of its slots. work: BF16 scratch of at least [M, 434]; scale_max: v7_scale_max of the layer."""
+    M, topk = topk_weights.shape
+    lib, stream = _libf7(), torch.cuda.current_stream(x.device).cuda_stream
+    nsm = torch.cuda.get_device_properties(x.device).multi_processor_count
+    if x.device not in _v7_scratch:
+        _v7_scratch[x.device] = torch.zeros(lib.fpf7_scratch_bytes(nsm), dtype=torch.uint8, device=x.device)
+    xq = work.data_ptr()
+    terms = 2 if variant & 4 else 1
+    xs, rs = xq + 384 * M * terms, xq + 432 * M * terms
+    dst = out if variant & 1 else slots
+    rc = lib.fpf7_xprep(x.data_ptr(), x.stride(0), M, terms, xq, xs, rs, out.data_ptr() if variant & 1 else None,
+                        out.stride(0), stream)
+    rc = rc or lib.fpf7_launch(
+        variant, xq, xs, rs, topk, sorted_ids.data_ptr(), expert_ids.data_ptr(), ntp.data_ptr(), W1.data_ptr(),
+        S1.data_ptr(), W2.data_ptr(), S2.data_ptr(), *scale_max, topk_weights.data_ptr(), dst.data_ptr(), dst.stride(0),
+        M * topk, float(relu2_clamp), expert_ids.numel(), *pf, _v7_scratch[x.device].data_ptr(), nsm, stream)
+    if rc != 0:
+        raise RuntimeError(f"fpf7 failed: {rc}")
 
 
 def fused_bm() -> int:

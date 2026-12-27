@@ -206,6 +206,7 @@ def conv_state_update(x: torch.Tensor, conv_state: torch.Tensor, state_indices: 
     """x [T, dim] raw conv inputs (unit column stride), conv_state [rows, dim, >= 3]. Run after the prefill
     kernels (they read the old states)."""
     N = cu_seqlens.numel() - 1
+    assert state_indices.is_contiguous()
     dim = x.shape[1]
     has = has_initial_state.view(torch.uint8) if has_initial_state.dtype == torch.bool else has_initial_state
     if N > 0:
@@ -1100,6 +1101,7 @@ def gdp_wy_prefill(
     bv = bv or _BV
     assert decay.stride(-1) == 1 and beta_logits.stride(-1) == 1 and beta_logits.stride(-2) == NH
     assert out.stride(-1) == 1 and out.stride(-2) == V
+    assert state_indices.is_contiguous()
     if N <= 0 or T == 0:
         return out
     if ckpt_chunks is not None:
@@ -1119,7 +1121,9 @@ def gdp_wy_prefill(
         qd, kd, vd = H * K, H * NH * K, H * NH * V
         es = q.element_size()
         assert cw.stride(1) == 1 and cw.shape[1] == 4 and cw.shape[0] == qd + kd + vd
-        assert q.stride(0) == k.stride(0) == v.stride(0) and q.stride(-1) == k.stride(-1) == v.stride(-1) == 1
+        # One row has no meaningful row stride.
+        assert T == 1 or q.stride(0) == k.stride(0) == v.stride(0)
+        assert q.stride(-1) == k.stride(-1) == v.stride(-1) == 1
         assert k.data_ptr() == q.data_ptr() + qd * es and v.data_ptr() == k.data_ptr() + kd * es
         post = torch.empty((T, qd + kd + vd), device=q.device, dtype=q.dtype)
         q = post[:, :qd].view(T, H, K)

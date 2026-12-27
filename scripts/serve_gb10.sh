@@ -21,6 +21,7 @@ PORT=${PORT:-8080}
 HOST=${HOST:-127.0.0.1}                          # 0.0.0.0 = reachable from the network (the API has no authentication)
 SPEC=${SPEC:-1}                                  # 1 = speculative decoding with the drafter, 0 = off
 # KV_BYTES                                       # KV cache pool in bytes; unset = tested size (below), empty = vLLM auto
+MIN_P=${MIN_P-0.005}                             # default min_p for requests that do not set it; empty = vLLM default (off)
 MOE_PRUNE=${MOE_PRUNE:-1}                        # 1 = decode-time routed-expert pruning (approximate), 0 = exact top-10
 DETACH=${DETACH:-0}                              # 1 = run the container in the background
 CONTAINER=${CONTAINER:-nemochonk-gb10}
@@ -61,6 +62,8 @@ if [ "$SPEC" = "1" ]; then
     -e VLLM_ML5_MTP_TAPS_FUSED=1 -e VLLM_ML5_MTP_SHORTCUT_PRE=1
   )
 fi
+GEN_ARGS=()
+if [ -n "$MIN_P" ]; then GEN_ARGS=(--override-generation-config "{\"min_p\": $MIN_P}"); fi
 KV_ARGS=()
 [ -n "$KV_BYTES" ] && KV_ARGS=(--kv-cache-memory-bytes "$KV_BYTES")
 
@@ -104,7 +107,7 @@ ENV_ARGS=(
 SERVE_ARGS=(
   --host "$HOST" --port "$PORT"
   --max-model-len "$MAXLEN" --max-num-seqs "$MAXSEQS" --max-num-batched-tokens "$MAXBATCHED"
-  --gpu-memory-utilization "$GMU" "${KV_ARGS[@]}" "${SPEC_ARGS[@]}" "$@"
+  --gpu-memory-utilization "$GMU" "${KV_ARGS[@]}" "${SPEC_ARGS[@]}" "${GEN_ARGS[@]}" "$@"
 )
 DOCKER_ARGS=(
   --init --name "$CONTAINER" --gpus all --ipc=host --network host

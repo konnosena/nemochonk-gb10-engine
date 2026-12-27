@@ -1,0 +1,144 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 NemoChonk GB10 contributors
+"""Fused routed-expert prefill kernel v7 (SW2_FUSED_V7) against FP32 activations and against v6.
+
+Needs the kernel libraries for the local GPU: ``ARCH=120a csrc_gb10/build.sh fpf fpf6 fpf7`` (121a on GB10).
+In the production container: ``pytest --noconftest tests/gb10/test_fused_moe_prefill.py`` (tests/conftest.py needs
+packages it does not have).
+"""
+
+import copy
+import pathlib
+import sys
+
+import pytest
+import torch
+
+from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
+    moe_align_block_size,
+)
+from vllm.model_executor.layers.fused_moe.moe_fused_mul_sum import moe_fused_mul_sum
+from vllm.models.mistral.mistral_large5.nvidia import sparse_w2 as sw2
+
+sys.path.insert(0, str(pathlib.Path(__file__).parents[2] / "csrc_gb10" / "bench"))
+from moe_synth import H, Layer, reference, relerr  # noqa: E402
+
+LIBS = pathlib.Path(sw2.__file__).parent / "sw2"
+pytestmark = pytest.mark.skipif(
+    not (torch.cuda.is_available() and (LIBS / "_fpf7_C.so").exists()),
+    reason="needs a GPU and csrc_gb10/build.sh fpf fpf6 fpf7",
+)
+
+
+@pytest.fixture(scope="module")
+def layer():
+    return Layer(E=24)
+
+
+def run_v7(L, x, ids, w, variant):
+    M, topk = ids.shape
+    ws = torch.empty((M * (topk + 1), H), dtype=torch.bfloat16, device="cuda")
+    slots, out = ws[: M * topk], torch.empty_like(x)
+    al = moe_align_block_size(ids, sw2.FUSED_V7_BM, L.E, None, ignore_invalid_experts=True)
+    sw2.fused_moe_prefill_v7(
+        x, w, L.W1, L.S1, L.W2, L.S2, sw2.v7_scale_max(L.S1, L.S2), slots,
+        ws[M * topk :], out, *al, L.clamp, variant=variant,
+    )
+    if not variant & 1:
+        moe_fused_mul_sum(slots.view(M, topk, H), w, out, topk_ids=ids)
+    return out
+
+
+def run_v6(L, x, ids, w):
+    M, topk = ids.shape
+    slots, out = x.new_empty((M * topk, H)), torch.empty_like(x)
+    al = moe_align_block_size(ids, sw2.fused_bm(), L.E, None, ignore_invalid_experts=True)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sw2, "FUSED_V6", True)
+        mp.setattr(sw2, "FUSED_V6_MIN_M", 0)
+        sw2.fused_moe_prefill(x, topk, L.W1, L.S1, L.W2, L.S2, slots, *al, L.clamp)
+    moe_fused_mul_sum(slots.view(M, topk, H), w, out, topk_ids=ids)
+    return out
+
+
+# 24 experts, top-10: from a few slots per expert (one partial block) to full and partial 64-slot blocks
+@pytest.mark.parametrize("tokens", [7, 40, 150, 700])
+@pytest.mark.parametrize("variant", [0, 1], ids=["slots", "atomic"])
+def test_error_not_above_v6(layer, tokens, variant):
+    x, ids, w = layer.batch(tokens)
+    ref = reference(layer, x, ids, w)
+    err = relerr(run_v7(layer, x, ids, w, variant), ref)
+    assert err < 0.12 and err < 1.05 * relerr(run_v6(layer, x, ids, w), ref)
+
+
+@pytest.mark.parametrize("tokens", [40, 700])
+@pytest.mark.parametrize("variant", [4, 5], ids=["slots", "atomic"])
+def test_second_x_term_halves_the_error(layer, tokens, variant):
+    x, ids, w = layer.batch(tokens)
+    ref = reference(layer, x, ids, w)
+    one_term = relerr(run_v7(layer, x, ids, w, variant & 1), ref)
+    assert relerr(run_v7(layer, x, ids, w, variant), ref) < 0.6 * one_term
+
+
+def test_slot_variant_is_deterministic_and_atomics_agree(layer):
+    x, ids, w = layer.batch(500)
+    a = run_v7(layer, x, ids, w, 0)
+    assert torch.equal(a, run_v7(layer, x, ids, w, 0))
+    # ten BF16 additions per output element instead of one FP32 sum
+    assert relerr(run_v7(layer, x, ids, w, 1), a.float()) < 0.01
+
+
+@pytest.mark.parametrize("variant", [0, 1], ids=["slots", "atomic"])
+def test_skipped_slots_do_not_contribute(layer, variant):
+    """topk_ids of -1 mark slots without an expert: same output as the same slots at weight zero."""
+    x, ids, w = layer.batch(300)
+    drop = torch.rand(ids.shape, device="cuda") < 0.3
+    drop[:, 0] = False
+    got = run_v7(layer, x, ids.masked_fill(drop, -1), w, variant)
+    ref = reference(layer, x, ids, w.masked_fill(drop, 0.0))
+    assert relerr(got, ref) < 0.12
+
+
+def test_outlier_tokens(layer):
+    """The x scale is per token and per 16 values: a token 2^20 times larger, or zero, leaves the others intact."""
+    x, ids, w = layer.batch(200)
+    base = run_v7(layer, x, ids, w, 0)
+    x2 = x.clone()
+    x2[3] *= 2.0**20
+    x2[5] = 0
+    got = run_v7(layer, x2, ids, w, 0)
+    keep = torch.ones(200, dtype=torch.bool, device="cuda")
+    keep[[3, 5]] = False
+    assert torch.isfinite(got).all()
+    # other tokens only see a different set of skipped (all-zero) neurons, which contributes nothing
+    assert torch.equal(got[keep], base[keep])
+    assert (got[5] == 0).all()
+
+
+def test_scales_far_below_the_largest(layer):
+    """Checkpoint layers have W13 groups 2^60 below the largest scale; v7 counts them as zero."""
+    L = copy.copy(layer)
+    low = torch.rand(L.S1.shape, device="cuda") < 0.15
+    L.S1 = L.S1.masked_fill(low, 62)
+    x, ids, w = layer.batch(300)
+    assert relerr(run_v7(L, x, ids, w, 0), reference(L, x, ids, w)) < 0.12
+
+
+def test_low_scale_layer(layer):
+    """Weight scales around 2^-67: with inputs larger by the same factor, the output only moves by W2's power of two."""
+    x, ids, w = layer.batch(300)
+    k1, k2 = (int(s.max()) - 60 for s in (layer.S1, layer.S2))
+    L = copy.copy(layer)
+    L.S1, L.S2 = layer.S1 - k1, layer.S2 - k2
+    got = run_v7(L, x * 2.0**k1, ids, w, 4)
+    assert torch.equal(got.float() * 2.0**k2, run_v7(layer, x, ids, w, 4).float())
+
+
+def test_scale_limit(layer):
+    s = layer.S1.clone()
+    s[0, 0, 0] = 128
+    assert sw2.v7_scale_max(s, layer.S2) is None
+
+
+def test_off_by_default():
+    assert not sw2.FUSED_V7

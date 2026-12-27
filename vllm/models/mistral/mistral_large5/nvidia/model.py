@@ -108,10 +108,6 @@ from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
 )
 from vllm.models.mistral.mistral_large5.nvidia import trunk_fused, wide_hq as _hq
 
-# round 10: VLLM_ML5_WIDE_HQ_DSA=1 (with VLLM_ML5_WIDE_HQ) -> in DSA blocks with an indexer the wide
-# read + RMSNorm also writes qkv_proj's Humming MXFP8 input (as for the GDP blocks; the indexer keeps reading the
-# stored bf16 rows), so qkv_proj skips process_input (one pass less over the normed rows; same bits)
-_WIDE_HQ_DSA = __import__("os").environ.get("VLLM_ML5_WIDE_HQ_DSA", "0") == "1"
 from vllm.models.mistral.mistral_large5.nvidia.wide_residual import (
     WideRead,
     WideReadResult,
@@ -469,7 +465,7 @@ class MistralLarge5DecoderLayer(nn.Module):
             mixer_read = WideRead(
                 self.attention_wide_residual,
                 self.input_layernorm,
-                self.self_attn.qkv_proj if _WIDE_HQ_DSA else None,
+                self.self_attn.qkv_proj if _hq.DSA else None,
             )
 
         if isinstance(self.mlp, MistralLatentMoE):

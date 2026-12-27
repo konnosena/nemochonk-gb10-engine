@@ -73,6 +73,7 @@ class _SeenGrams:
         self.initial = np.empty(0, dtype=np.uint64)
         self.added: set[int] = set()
         self.last = 0
+        self.repeated = False
 
     def last_is_repeated(self, tokens) -> bool:
         """Whether the last `n` tokens also end earlier in `tokens`, which only
@@ -86,15 +87,15 @@ class _SeenGrams:
             grams.sort()
             self.initial = grams
             self.num_tokens = num_tokens
-            return _count(grams, self.last) > 1
-        repeated = self.last in self.added
+            self.repeated = _count(grams, self.last) > 1
         for i in range(self.num_tokens, num_tokens):
             new, old = tokens[i] + 1, tokens[i - self.n] + 1
             self.last = (self.last * _BASE + new - old * self.drop) & _MASK
-            repeated = self.last in self.added
+            seen = self.last in self.added
+            self.repeated = seen or _count(self.initial, self.last) > 0
             self.added.add(self.last)
         self.num_tokens = num_tokens
-        return repeated or _count(self.initial, self.last) > 0
+        return self.repeated
 
 
 class _Copying:

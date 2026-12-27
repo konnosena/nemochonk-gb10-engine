@@ -503,7 +503,8 @@ def test_scheduler_finds_the_same_matches(num_prompt_tokens):
         for i in range(num_prompt_tokens, min(len(text), 200)):
             copying = planner.copying.setdefault(request, _Copying(request, MIN_MATCH))
             match = longest_match(text[:i], num_prompt_tokens)
-            assert copying.last_is_repeated(request) == (match > 0)
+            for _ in "ab":  # Not every step brings a token.
+                assert copying.last_is_repeated(request) == (match > 0)
             request.append_output_token_ids(text[i])
 
 

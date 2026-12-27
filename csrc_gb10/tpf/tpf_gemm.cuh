@@ -160,7 +160,8 @@ __device__ __forceinline__ void mma_frag(float (&d)[4][4][4], const Frag& f) {
 
 // Epi: static constexpr int HALO (rows of overlap at the tile's top); operator()(SmemGemm&, State&, int row0, int n0),
 // called by the NTE epilogue threads when the tile (BF16, x row factor) is in sm.e. State lives as long as the thread.
-// With FP32, store(row, column, y0, y1) takes the accumulators of two columns instead and sm.e stays empty.
+// With FP32, store(row, column, y0, y1) takes the accumulators of two columns instead for the tiles where direct(n0), and
+// sm.e stays empty.
 template <bool FP4, class Epi>
 __device__ __forceinline__ void gemm_loop(SmemGemm& sm, const Operands& p, const TileOrder& order, int rows,
                                           const Epi& epi) {
@@ -239,8 +240,13 @@ __device__ __forceinline__ void gemm_loop(SmemGemm& sm, const Operands& p, const
         for (int j = 0; j < 4; ++j) {
           const float y0 = __fmul_rn(d[i][j][2 * h], f), y1 = __fmul_rn(d[i][j][2 * h + 1], f);
           const int c = 32 * nw + 8 * j + 2 * q;
-          if constexpr (Epi::FP32) epi.store(R, n0 + c, y0, y1);
-          else *reinterpret_cast<uint32_t*>(&sm.e[r][c]) = pack2(y0, y1);
+          if constexpr (Epi::FP32) {
+            if (epi.direct(n0)) {
+              epi.store(R, n0 + c, y0, y1);
+              continue;
+            }
+          }
+          *reinterpret_cast<uint32_t*>(&sm.e[r][c]) = pack2(y0, y1);
         }
       }
     mbar_arrive(&sm.e_full);
@@ -303,7 +309,21 @@ struct EpiFp32 : EpiBase {  // the accumulators
   __device__ __forceinline__ void store(int R, int col, float y0, float y1) const {
     if (R < rows && col < N) *reinterpret_cast<float2*>(out + R * ldo + col) = make_float2(y0, y1);
   }
+  __device__ __forceinline__ bool direct(int) const { return true; }
   __device__ __forceinline__ void operator()(SmemGemm&, State&, int, int) const {}
+};
+
+struct EpiSplit : EpiBase {  // BF16 rows of the first N0 columns (a multiple of BN), the accumulators of the others
+  static constexpr bool FP32 = true;
+  EpiPlain first;
+  EpiFp32 second;
+  __device__ __forceinline__ bool direct(int n0) const { return n0 >= first.N; }
+  __device__ __forceinline__ void store(int R, int col, float y0, float y1) const {
+    second.store(R, col - first.N, y0, y1);
+  }
+  __device__ __forceinline__ void operator()(SmemGemm& sm, State& st, int row0, int n0) const {
+    if (!direct(n0)) first(sm, st, row0, n0);
+  }
 };
 
 struct EpiRelu2Mx8 : EpiBase {  // clamped ReLU^2 (with the BF16 rounding points of the activation), then MXFP8

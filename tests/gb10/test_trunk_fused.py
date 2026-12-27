@@ -203,12 +203,12 @@ def test_two_segment_gemm_is_the_sum_of_two():
     torch.testing.assert_close(got.float(), want, rtol=2**-7, atol=float(want.abs().max()) * 2**-8)
 
 
-def test_fp32_gemm_rounds_to_the_bf16_one():
-    """The router's output format; its weight has fewer rows than a tile here."""
-    _, gate = twins(32, HIDDEN, False, seed=1)
+def test_split_gemm_matches_two_gemms():
+    """The latent down-projection in BF16 with the router in FP32 behind it; the router has fewer rows than a tile here."""
+    (_, down), (_, gate) = twins(768, HIDDEN, False, seed=1), twins(32, HIDDEN, False, seed=3)
     q, s, _ = quantized(rand(ROWS, HIDDEN, seed=2), False)
-    logits = trunk_fused._gemm(gate, q, s, dtype=torch.float32)
-    assert logits.shape == (ROWS, 32)
+    latent, logits = trunk_fused.split_gemm(torch.cat([down.tiles, gate.tiles]), q, s, 768, 32)
+    assert torch.equal(latent, down.run_q(q, s))
     assert torch.equal(logits.bfloat16(), gate.run_q(q, s))
 
 

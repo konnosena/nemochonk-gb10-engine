@@ -23,6 +23,7 @@ A modified vLLM engine for serving **NemoChonk-Nano-95B-A7B-Preview** to several
 - **Speculative decoding.** The model's MTP layer drafts tokens with a 32K reduced draft vocabulary. The draft
   length follows the batch size: 2 tokens for one running request, 1 token for 2 to 12, none from 13 up. Where
   the output repeats the request's own prompt or output, copied tokens are verified instead (`SPEC=copy`, the default).
+- **Image input.** The model's vision encoder is served too: requests may contain images next to text. The output is text.
 - **Japanese drafter.** MTP drafter weights distilled on Japanese self-generated data, published at
   [`konnosena/nemochonk-nano-ja-mtp-drafter`](https://huggingface.co/konnosena/nemochonk-nano-ja-mtp-drafter).
 
@@ -130,6 +131,19 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
   -d '{"model": "nemochonk-nano", "messages": [{"role": "user", "content": "こんにちは"}]}'
 ```
 
+Images go into the same endpoint as a URL or as base64 data:
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d @- <<EOF
+{"model": "nemochonk-nano", "messages": [{"role": "user", "content": [
+  {"type": "image_url", "image_url": {"url": "data:image/png;base64,$(base64 -w0 image.png)"}},
+  {"type": "text", "text": "この画像に書かれている文字を書き出してください。"}]}]}
+EOF
+```
+
+An image takes up to about 3,000 tokens; its longer side is scaled down to 1,540 pixels if it is larger. Image input is
+checked to work, but its accuracy and speed are not measured yet. Audio and video are not supported by the model.
+
 ### Settings
 
 | Variable | Default | Meaning |
@@ -171,6 +185,7 @@ python3 scripts/bench_gb10.py decode --levels 1,8,16,32
 
 NVIDIA GB10 (DGX Spark とその OEM 機) 1 台で NemoChonk-Nano-95B-A7B-Preview を多人数に配信するための、vLLM の改造版です。
 GB10 向けの prefill カーネル、多人数向けのスケジューラと MoE の expert 間引き、MTP による投機的デコード、日本語向けの drafter を含みます。
+文章のほかに画像の入力にも対応しています (出力は文章です)。
 モデルの重みは公式の配布元から、drafter は Hugging Face の `konnosena/nemochonk-nano-ja-mtp-drafter` から取得し、`scripts/install_gb10.sh` のあと `scripts/serve_gb10.sh` で起動します。
 expert の間引きは近似です。`MOE_PRUNE=0` で厳密な top-10 に戻せます。
 
